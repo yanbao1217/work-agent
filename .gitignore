@@ -19,7 +19,10 @@ __pycache__/
 .venv/
 venv/
 
-# 项目工作目录：保留目录占位（.gitkeep 已跟踪），忽略其中内容
-/logs/
-/tmp/
-/docs/
+# 项目工作目录：保留目录占位（.gitkeep），忽略其中内容
+/logs/*
+!/logs/.gitkeep
+/tmp/*
+!/tmp/.gitkeep
+/docs/*
+!/docs/.gitkeep

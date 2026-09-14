@@ -2,10 +2,18 @@
 
 输入一个 PR 链接，快速知道"这个 PR 改了哪些地方、每处修改对应什么功能"。
 
-## 使用方式
+## 安装
 
 ```bash
-cd /home/ly/utils/work-agent
+git clone https://github.com/{你的用户名}/work-agent.git
+cd work-agent
+```
+
+## 使用方式
+
+在本项目根目录启动 Claude Code：
+
+```bash
 claude
 ```
 
