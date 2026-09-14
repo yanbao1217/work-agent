@@ -1,0 +1,25 @@
+# Claude Code 本地配置（每人不同，不提交）
+.claude/settings.local.json
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+
+# 操作系统
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 虚拟环境 / 环境变量
+.env
+.env.*
+.venv/
+venv/
+
+# 项目工作目录：保留目录占位（.gitkeep 已跟踪），忽略其中内容
+/logs/
+/tmp/
+/docs/
