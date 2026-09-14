@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-本项目是我创建的 PR 解读 agent：输入一个 PR 链接（GitCode / GitHub），读取 PR 并告诉用户"这个 PR 修改了哪些地方、每处修改对应什么功能"。
+本项目是我的 Claude Code 工作仓库，含两个 skill：`pr-explain` 负责 PR 解读（只读），`repo-write` 负责受控的 GitHub 写操作（创建 Issue、评论、编辑 PR 元信息与状态标签）。
 
 ## 工作原则
 
@@ -24,7 +24,11 @@
 - 请告诉我使用了哪个skill
 - 将整个工作过程的日志按照时间戳保存在log目录中
 - 在临时路径`/tmp`下创建文件夹时加上后缀`_{timestamp}`
-- 本项目所有 skill 均为只读工具，禁止对远程仓库做任何写操作（评论、更新 PR、创建 Issue 等）
+- Skill 按读写分级管理：
+  - `pr-explain` 为只读 skill，禁止对远程仓库做任何写操作
+  - `repo-write` 为受控写 skill（仅 GitHub）：仅允许创建 Issue、评论（PR/Issue）、编辑 PR 元信息（标题/描述/base）、变更 PR/Issue 状态（关闭/重开/draft 转正）与打标签；每次写操作前必须向用户完整预览（目标仓库 + 将发布内容全文 + 精确命令）并获确认；一次确认只覆盖一个对象的一个操作，禁止批量写
+- 全仓库一律禁止：合并 PR、向任何分支推送代码、删除分支或仓库
+- token 不写入日志或任何落盘文件明文
 - 使用git时commit message里不能包含Co-Authored-By
 
 ## 日志记录规范
