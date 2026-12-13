@@ -273,13 +273,41 @@ def verify(preview, state):
     return {"url": url, "fields": actual}
 
 
+def proof(state):
+    return {"version": 1, "preview_digest": state["digest"], "status": state["status"], "state_sha256": digest(state)}
+
+
+def save_state(run, state):
+    # Either both atomic replacements finish, or reopening this run fails closed before gh.
+    write_json(run / "write-proof.json", proof(state))
+    write_json(run / "state.json", state)
+
+
+def load_state(run):
+    remedy = "inspect GitHub manually before preparing a fresh run; do not resend"
+    try:
+        preview = read_json(run / "preview.json")
+        r = validate(preview["request"])
+        require(command(r) == preview["command"], "stored command mismatch")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"missing or invalid write preview; {remedy}") from exc
+    try:
+        state = read_json(run / "state.json")
+        require(state["digest"] == digest(preview) and read_json(run / "write-proof.json") == proof(state),
+                "write evidence mismatch")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"write evidence missing or inconsistent; inspect {target_url(r)} manually "
+                         "before preparing a fresh run; do not resend") from exc
+    return preview, state
+
+
 def unverified(run, preview, state, exc):
     state.update(status="unverified", error=redact(str(exc)))
     request = preview["request"]
     if request["operation"] in ("create-issue", "comment") and not state.get("receipt"):
         # Querying lists cannot establish authorship or identify this specific dispatch.
         state["manual_check_url"] = target_url(request)
-    write_json(run / "state.json", state)
+    save_state(run, state)
     return state
 
 
@@ -290,33 +318,27 @@ def reconcile(run, preview, state):
         state.pop("error", None)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return unverified(run, preview, state, exc)
-    write_json(run / "state.json", state)
+    save_state(run, state)
     return state
 
 
 def handle(args, run):
-    preview_file, state_file = run / "preview.json", run / "state.json"
+    preview_file = run / "preview.json"
     if args.stage == "prepare":
         r = validate(read_json(args.request))
-        if preview_file.exists():
-            saved = read_json(preview_file)
+        if any((run / name).exists() for name in ("preview.json", "state.json", "write-proof.json")):
+            saved, state = load_state(run)
             require(saved["request"] == r, "different request: use a new run directory")
-            require(state_file.exists(), "missing write state; inspect GitHub before creating a new run")
-            state = read_json(state_file)
             require(state["status"] == "prepared", "this run is already used; inspect status")
-            require(state["digest"] == digest(saved), "stored preview digest mismatch")
             return dict(saved, **state)
-        require(not state_file.exists(), "missing original preview")
         preview = dict(make_preview(r), preview_id=secrets.token_hex(16))
         state = {"status": "prepared", "digest": digest(preview)}
         write_json(preview_file, preview)
-        write_json(state_file, state)
+        save_state(run, state)
         return dict(preview, **state)
 
-    state, preview = read_json(state_file), read_json(preview_file)
-    require(digest(preview) == state.get("digest"), "stored preview digest mismatch")
-    r = validate(preview["request"])
-    require(command(r) == preview["command"], "stored command mismatch")
+    preview, state = load_state(run)
+    r = preview["request"]
     if args.stage == "status":
         if state["status"] == "unverified" and state.get("manual_check_url") and not state.get("receipt"):
             return state
@@ -329,10 +351,10 @@ def handle(args, run):
     require(state["status"] == "prepared", "already attempted or stale; inspect status")
     if dict(make_preview(r, preparing=False), preview_id=preview["preview_id"]) != preview:
         state.update(status="stale")
-        write_json(state_file, state)
+        save_state(run, state)
         raise ValueError("GitHub target changed; prepare a new preview")
     state.update(status="executing")
-    write_json(state_file, state)
+    save_state(run, state)
     event(run, "repo-write", "dispatch", "executing", digest=state["digest"],
           repository=r["repository"], number=r.get("number"), operation=r["operation"])
     try:
@@ -341,9 +363,10 @@ def handle(args, run):
         if r["operation"] in {"create-issue", "comment"}:
             receipt_number(r, result)
             state["receipt"] = result
-        write_json(state_file, state)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return unverified(run, preview, state, exc)
+    if "receipt" in state:
+        save_state(run, state)
     return reconcile(run, preview, state)
 
 

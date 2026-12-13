@@ -21,6 +21,7 @@ from tasklog import clean, event, locked, redact, write_json
 
 SKILL = "pr-explain"
 MAX_PATHS = 4
+PAGE_CHARS = 12000
 NAME = r"(?!\.{1,2}(?:[/#]|$))[A-Za-z0-9_.][A-Za-z0-9_.-]*"
 URL_PATH = re.compile(rf"/({NAME}/{NAME})/(pull|pulls|merge_requests)/([1-9][0-9]*)(?:/(?:files|commits|diff))?/?")
 ISSUE = re.compile(rf"(?:(?:https://(github\.com|gitcode\.com)/({NAME}/{NAME})/issues/)|(?<![\w/])(?:({NAME}/{NAME}))?#)([1-9][0-9]*)\b")
@@ -139,16 +140,23 @@ def load(run):
     return summary
 
 
-def brief(summary, run, reused):
-    return dict(status="ready", repository=summary["repository"], number=summary["number"],
-                title=summary["title"][:180], head_sha=summary["head_sha"],
-                base_sha=summary["base_sha"], merge_base_sha=summary["merge_base_sha"], source=summary["source"],
-                file_count=len(summary["files"]), commit_count=len(summary["commits"]),
-                issues=summary["issues"][:8], reused=reused, summary=str(run / "summary.json"),
-                report=summary["report"])
+def brief(summary, run, reused, file_limit=None):
+    result = dict(status="ready", repository=summary["repository"], number=summary["number"],
+                  title=summary["title"][:180], head_sha=summary["head_sha"],
+                  base_sha=summary["base_sha"], merge_base_sha=summary["merge_base_sha"], source=summary["source"],
+                  file_count=len(summary["files"]), commit_count=len(summary["commits"]),
+                  issues=summary["issues"][:8], reused=reused, summary=str(run / "summary.json"),
+                  report=summary["report"])
+    if file_limit is not None:
+        result["files"] = summary["files"][:file_limit]
+        if file_limit < result["file_count"]:
+            result["next_offset"] = file_limit
+    return result
 
 
 def collect(args, run):
+    if args.files is not None and not 1 <= args.files <= 200:
+        raise ValueError("--files must be between 1 and 200")
     identity = parse_url(args.url)
     if bool(args.source) != bool(args.metadata):
         raise ValueError("--source and --metadata must be supplied together")
@@ -179,7 +187,7 @@ def collect(args, run):
         if any(cached.get(k) != v for k, v in meta.items()):
             cached.update(meta)
             save(run, cached)
-        return brief(cached, run, True)
+        return brief(cached, run, True, args.files)
     if not args.source and repo.exists() and any(repo.glob("*.lock")):
         # A killed fetch can leave lock/pack files. Keep them for diagnosis, never unlink a Git lock.
         preserved = Path(tempfile.mkdtemp(prefix="interrupted-", dir=run))
@@ -192,7 +200,7 @@ def collect(args, run):
     summary = dict(meta, **facts, report=report)
     summary["commits"] = clean(summary["commits"])
     save(run, summary)
-    return brief(summary, run, False)
+    return brief(summary, run, False, args.files)
 
 
 def save(run, summary):
@@ -206,13 +214,24 @@ def excerpt(items, key, args):
     result = {"total": len(items), "offset": args.offset}
     if key in ("body", "diff"):
         text = redact("\n".join(selected))
-        result[key] = text[:12000]
-        result["clipped"] = len(text) > 12000
+        start = args.char_offset or 0
+        if start > len(text):
+            raise ValueError("--char-offset exceeds the selected text length")
+        end = start + PAGE_CHARS
+        result[key] = text[start:end]
+        result["clipped"] = end < len(text)
+        if args.char_offset is not None or len(text) > PAGE_CHARS:
+            result["char_offset"] = start
+        if len(text) > PAGE_CHARS:
+            result["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if result["clipped"]:
+            result["next_char_offset"] = end
     elif key == "commits":
+        selected = clean(selected)
         result[key] = [item[:300] for item in selected]
         result["clipped"] = any(len(item) > 300 for item in selected)
     else:
-        result[key] = selected
+        result[key] = clean(selected)
     return result
 
 
@@ -237,6 +256,9 @@ def inspect(args, run, summary=None):
         kind = "pr" if "pull_request" in data else "issue"
         write_json(path, clean(dict(ref=args.ref, kind=kind, title=data["title"], body=data.get("body") or "")))
         return {"issue": str(path), "kind": kind, "title": redact(data["title"])[:180]}
+    if args.char_offset is not None:
+        if args.char_offset < 0 or not (len(args.path or []) == 1 or (not args.path and args.section == "body")):
+            raise ValueError("--char-offset requires body or one text path, with a nonnegative value")
     if not args.path:
         items = summary[args.section]
         return excerpt(items.splitlines() if args.section == "body" else items, args.section, args)
@@ -249,12 +271,14 @@ def inspect(args, run, summary=None):
     verify_paths(summary["git_dir"], summary["merge_base_sha"], summary["head_sha"], selected)
     if len(selected) == 1:
         return patch_for(summary, selected[0], args)
-    return {"patches": [dict(patch_for(summary, item, args), path=item["path"]) for item in selected]}
+    return {"patches": [dict(patch_for(summary, item, args), path=redact(item["path"])) for item in selected]}
 
 
 def patch_for(summary, item, args):
     if item["additions"] is None:
-        return {"binary": True, "path": item["path"]}
+        if args.char_offset is not None:
+            raise ValueError("--char-offset requires a text diff")
+        return {"binary": True, "path": redact(item["path"])}
     paths = [item["path"]]
     if "old_path" in item:
         paths.append(item["old_path"])
@@ -274,11 +298,13 @@ def main():
             cmd.add_argument("url")
             cmd.add_argument("--source", type=Path)
             cmd.add_argument("--metadata", type=Path)
+            cmd.add_argument("--files", type=int, metavar="N", help="include the first 1..200 changed files")
         elif name == "inspect":
             view = cmd.add_mutually_exclusive_group()
             view.add_argument("--path", action="append", help=f"repeat for up to {MAX_PATHS} changed files")
             view.add_argument("--section", choices=("files", "body", "commits", "issues"), default="files")
             cmd.add_argument("--offset", type=int, default=0)
+            cmd.add_argument("--char-offset", type=int, help="Unicode offset within the selected body or diff lines")
             cmd.add_argument("--limit", type=int, default=30)
         elif name == "issue":
             cmd.add_argument("--ref", required=True)
@@ -288,9 +314,11 @@ def main():
     try:
         with locked(run):
             info = {}
+            if args.command == "collect" and args.files is not None:
+                info["file_limit"] = args.files
             if args.command == "inspect":
                 info.update(section="diff" if args.path else args.section, path=args.path,
-                            offset=args.offset, limit=args.limit)
+                            offset=args.offset, limit=args.limit, char_offset=args.char_offset)
             if args.command == "issue":
                 info.update(ref=args.ref)
             event(run, SKILL, args.command, "started", **info)
@@ -305,7 +333,9 @@ def main():
                   head=snapshot["head_sha"], merge_base=snapshot["merge_base_sha"],
                   evidence=result.get("issue", "summary.json"),
                   clipped=any(row.get("clipped") for row in result.get("patches", [result])))
-        print(json.dumps(clean(result), ensure_ascii=False, separators=(",", ":")))
+        # Inspect redacts text before slicing; another regex pass on a fragment can change its contents.
+        output = result if args.command == "inspect" else clean(result)
+        print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         error = redact(str(exc)) if not isinstance(exc, subprocess.SubprocessError) else (

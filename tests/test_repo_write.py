@@ -55,6 +55,16 @@ if args[1] == "list":
 valid = {("issue", "create"), ("pr", "edit"), ("pr", "comment"), ("issue", "close"),
          ("issue", "reopen"), ("pr", "ready"), ("issue", "edit")}
 assert tuple(args[:2]) in valid, args
+if "MOCK_CHECKPOINT" in os.environ:
+    import hashlib
+    run = Path(os.environ["MOCK_CHECKPOINT"])
+    state = json.loads((run / "state.json").read_text())
+    proof = json.loads((run / "write-proof.json").read_text())
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert state["status"] == proof["status"] == "executing"
+    assert hashlib.sha256(encoded).hexdigest() == proof["state_sha256"]
+    assert state["digest"] == proof["preview_digest"]
+    data["observed_proof"] = proof["preview_digest"]
 target = data["object"]
 url = "https://github.com/acme/widget/" + ("pull/" if args[0] == "pr" else "issues/") + str(target["number"])
 if args[1] == "comment":
@@ -130,6 +140,66 @@ class RepoWrite(unittest.TestCase):
         self.assertEqual([o["status"] for o in results], ["verified", "verified"])
         self.assertEqual(self.get()["writes"], 1)
         self.assertEqual(self.get()["object"]["title"], title)
+
+    def test_restored_prepared_state_never_reissues_a_write(self):
+        for index, (op, fields, disconnect) in enumerate((
+            ("comment", {"kind": "pr", "number": 12, "body": "once"}, False),
+            ("create-issue", {"title": "fixture issue"}, True),
+            ("edit-pr-meta", {"number": 12, "title": "new title"}, False),
+        )):
+            with self.subTest(op=op):
+                self.run_dir = self.root / f"restore {index}"
+                self.put(dict(self.get(), disconnect=disconnect))
+                preview = self.prepare(op, **fields)
+                state_path = self.run_dir / "state.json"
+                prepared = state_path.read_bytes()
+                self.cli("apply", "--confirm", preview["digest"], success=not disconnect)
+                calls = self.db.with_suffix(".calls")
+                before = calls.read_bytes()
+                proof = self.run_dir / "write-proof.json"
+                saved_proof = proof.read_bytes()
+                state_path.write_bytes(prepared)
+                for stage, options in (("prepare", ("--request", str(self.request))),
+                                       ("apply", ("--confirm", preview["digest"])), ("status", ())):
+                    error = self.cli(stage, *options, success=False)
+                    self.assertIn("inspect", error["error"])
+                    self.assertEqual(state_path.read_bytes(), prepared)
+                    self.assertEqual(proof.read_bytes(), saved_proof)
+                self.assertEqual(self.get()["writes"], index + 1)
+                self.assertEqual(calls.read_bytes(), before)
+
+    def test_cached_verified_requires_its_original_receipt_and_readback(self):
+        preview = self.prepare("comment", kind="pr", number=12, body="do not log this fixture")
+        self.cli("apply", "--confirm", preview["digest"])
+        state_path = self.run_dir / "state.json"
+        original = state_path.read_bytes()
+        calls = self.db.with_suffix(".calls")
+        before = calls.read_bytes()
+        proof = self.run_dir / "write-proof.json"
+        self.assertNotIn("do not log this fixture", proof.read_text())
+        self.assertEqual(self.cli("status")["verified"]["id"], 432)
+        self.assertEqual(self.cli("apply", "--confirm", preview["digest"])["status"], "verified")
+        for field, wrong in (("id", 433), ("author", "other"), ("url", "https://example.invalid/replacement")):
+            with self.subTest(field=field):
+                changed = json.loads(original)
+                changed["verified"][field] = wrong
+                state_path.write_text(json.dumps(changed))
+                self.cli("status", success=False)
+        state_path.write_text(json.dumps({"digest": preview["digest"], "status": "verified"}))
+        self.cli("apply", "--confirm", preview["digest"], success=False)
+        state_path.write_bytes(original)
+        proof.unlink()  # Legacy runs and an accidentally lost witness both require manual review.
+        self.cli("status", success=False)
+        self.cli("apply", "--confirm", preview["digest"], success=False)
+        self.assertEqual(calls.read_bytes(), before)
+        self.assertEqual(self.get()["writes"], 1)
+
+    def test_independent_record_is_durable_before_dispatch(self):
+        # Have the gh double observe both pre-dispatch files at the actual mutation boundary.
+        self.env["MOCK_CHECKPOINT"] = str(self.run_dir)
+        preview = self.prepare("create-issue", title="checkpoint")
+        self.cli("apply", "--confirm", preview["digest"])
+        self.assertEqual(self.get()["observed_proof"], preview["digest"])
 
     def test_confirmation_applies_to_one_preview_only(self):
         first = self.prepare("comment", kind="pr", number=12, body="same")

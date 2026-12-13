@@ -1,5 +1,6 @@
 """Real Git histories and offline REST doubles for the read-only skill."""
 
+import hashlib
 import io
 import json
 import os
@@ -133,8 +134,8 @@ class GitCases(unittest.TestCase):
         self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
         return json.loads(proc.stdout if ok else proc.stderr)
 
-    def collect(self, **kwargs):
-        return self.cli("collect", URL, "--source", str(self.src), "--metadata", str(self.meta), **kwargs)
+    def collect(self, *args, **kwargs):
+        return self.cli("collect", URL, "--source", str(self.src), "--metadata", str(self.meta), *args, **kwargs)
 
     def logs(self):
         return [json.loads(row) for f in self.run_dir.glob("*.log") for row in f.read_text().splitlines()]
@@ -156,6 +157,85 @@ class GitCases(unittest.TestCase):
         self.cli("inspect", "--path", "not-changed", ok=False)
         self.cli("inspect", "--limit", "201", ok=False)
         self.assertEqual(self.cli("inspect", "--section", "body")["body"], self.payload["body"])
+
+    def test_collect_file_preview_reuses_verified_inventory(self):
+        for n in ("0", "201"):
+            self.collect("--files", n, ok=False)
+        self.assertFalse((self.run_dir / "summary.json").exists())
+        first = self.collect("--files", "1")
+        rows = self.cli("inspect", "--section", "files")["files"]
+        self.assertEqual(first["file_count"], len(rows))
+        self.assertEqual(first["files"], rows[:1])
+        rest = self.cli("inspect", "--offset", str(first["next_offset"]))["files"]
+        self.assertEqual(first["files"] + rest, rows)
+        again = self.collect("--files", str(len(rows)))
+        self.assertTrue(again["reused"])
+        self.assertEqual(again["files"], rows)
+        self.assertNotIn("next_offset", again)
+        self.assertNotIn("files", self.collect())
+        self.assertEqual(sum(row["stage"] == "diff" for row in self.logs()), 1)
+
+    def test_selected_body_range_paginates_after_redaction(self):
+        secret = "synthetic-boundary-credential"
+        env = dict(os.environ, FIXTURE_TOKEN=secret)
+        text = "界" * 11997 + secret + "🙂" * 14000
+        self.payload["body"] = "first\r\n" + text + "\r\nlast"
+        self.meta.write_text(json.dumps(self.payload))
+        self.collect(env=env)
+        args = ("inspect", "--section", "body", "--offset", "1", "--limit", "1")
+        expected = text.replace(secret, "[REDACTED]")
+        fingerprint = hashlib.sha256(expected.encode()).hexdigest()
+        parts = []
+        start = 0
+        while True:
+            page = self.cli(*args, "--char-offset", str(start), env=env)
+            parts.append(page["body"])
+            self.assertEqual((page["text_sha256"], page["char_offset"]), (fingerprint, start))
+            self.assertLessEqual(len(page["body"]), 12000)
+            self.assertNotIn(secret, page["body"])
+            if not page["clipped"]:
+                self.assertNotIn("next_char_offset", page)
+                break
+            self.assertEqual(page["next_char_offset"], start + 12000)
+            self.assertLess(page["next_char_offset"], len(expected))
+            start = page["next_char_offset"]
+        self.assertEqual("".join(parts), expected)
+        self.assertEqual(self.cli(*args, "--char-offset", str(len(expected)), env=env)["body"], "")
+        self.cli(*args, "--char-offset", str(len(expected) + 1), ok=False, env=env)
+        self.cli(*args, "--char-offset", "-1", ok=False, env=env)
+        self.payload["body"] = self.payload["body"].replace(secret, "edited")
+        self.meta.write_text(json.dumps(self.payload))
+        self.assertTrue(self.collect(env=env)["reused"])
+        self.assertNotEqual(self.cli(*args, env=env)["text_sha256"], fingerprint)
+        self.payload["body"] = "first\n" + "x" * 12000 + "\nlast"
+        self.meta.write_text(json.dumps(self.payload))
+        self.assertTrue(self.collect()["reused"])
+        exact = self.cli(*args)
+        self.assertEqual(exact["body"], "x" * 12000)
+        self.assertFalse(exact["clipped"])
+        self.assertNotIn("text_sha256", exact)
+        self.assertNotIn("next_char_offset", exact)
+
+    def test_batch_diff_first_page_continues_single_text_path(self):
+        secret = "synthetic-patch-credential"
+        env = dict(os.environ, FIXTURE_TOKEN=secret)
+        added = "界" * 11996 + secret + "Z" * 11993
+        (self.src / "code.py").write_text(added + "\n")
+        self.payload["head"]["sha"] = self.commit("long text line")
+        self.meta.write_text(json.dumps(self.payload))
+        self.collect(env=env)
+        args = ("inspect", "--path", "code.py", "--offset", "6", "--limit", "1")
+        first = self.cli(*args, "--path=-image", env=env)["patches"][0]
+        second = self.cli(*args, "--char-offset", str(first["next_char_offset"]), env=env)
+        expected = "+" + added.replace(secret, "[REDACTED]")
+        self.assertEqual(len(expected), 24000)
+        self.assertEqual(first["diff"] + second["diff"], expected)
+        self.assertEqual(first["text_sha256"], hashlib.sha256(expected.encode()).hexdigest())
+        self.assertEqual(second["text_sha256"], first["text_sha256"])
+        self.assertNotIn("next_char_offset", second)
+        for flags in (("--path=-image",), ("--path", "code.py", "--path=-image"),
+                      ("--section", "files"), ("--section", "commits"), ("--section", "issues")):
+            self.cli("inspect", *flags, "--char-offset", "0", ok=False)
 
     def test_resume_metadata_refresh_no_second_diff_and_tamper_detection(self):
         self.assertFalse(self.collect()["reused"])

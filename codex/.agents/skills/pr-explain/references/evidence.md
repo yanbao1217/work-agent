@@ -2,9 +2,19 @@
 
 使用 Python 3.9+、Git。GitHub 支持 `/pull/N`，优先使用环境中的 `GH_TOKEN` 或 `GITHUB_TOKEN`，也可用已登录的 `gh`，公开仓库可匿名访问。GitCode 支持 `/pull/N`、`/pulls/N`、`/merge_requests/N`，API 需要本地 `GITCODE_TOKEN`。Git 拉取使用本机 HTTPS 凭据。不要索取、打印或把凭据写入 URL。
 
-## 补足证据
+## 翻页与续读
 
-- 多文件示例为 `python3 tools/pr_explain.py inspect --run "$RUN" --path="$CODE" --path="$TEST"`，返回有序 `patches`。路径须互异且属于该 PR。每个文件独立按 `--offset`（从 0 起）与 `--limit`（1 至 200）分页。检查每项的 total 与 clipped。片段截断时缩小范围，超长单行改用固定版本的 git show 定位。
+- `collect --files N` 同时给出前 N 个文件，N 为 1 至 200。只查概况时省略该参数。若有 next_offset，用 `python3 tools/pr_explain.py inspect --run "$RUN" --offset "$NEXT_OFFSET"` 继续。后续用 offset 加本页条数与 total 比较，直到读完所需范围。
+- 多文件示例为 `python3 tools/pr_explain.py inspect --run "$RUN" --path="$CODE" --path="$TEST"`。路径须互异且属于该 PR。按输入顺序检查 patches 各项。正文和文本补丁用 `--offset`（从 0 起）和 `--limit`（1 至 200，默认 30）选择行，total 是总行数。
+- 同一行范围先统一换行并脱敏，每次至多返回 12,000 个字符。clipped 为真时保持原行范围和路径，按 next_char_offset 逐段续读。批次中只续读目标文件，正文改用 `--section body`。示例假定首段使用默认行范围。
+
+```sh
+python3 tools/pr_explain.py inspect --run "$RUN" --path="$CODE" --char-offset "$NEXT_CHAR_OFFSET"
+```
+
+只拼接正文或 diff 字段，段间不加换行。最后一段没有 next_char_offset。长文本各段的 text_sha256 须相同，并等于拼接结果按 UTF-8 计算的 SHA-256。若重新采集、版本或校验值变化，丢弃旧片段，重新核对。读完一个行范围后仍需根据 total 判断是否还有后续行。
+
+## 补足证据
 
 - `summary.json` 保存元数据、文件、提交标题、Git 目录与三个 SHA。只选问题涉及的字段。文件统计来自 Git，二进制增删行为 null，重命名另含 `old_path`。Git 提交范围为 `base..head`。
 - 需要关联事项时，从 `issues` 选一项运行 `python3 tools/pr_explain.py issue --run "$RUN" --ref 'owner/repo#12'`，检查返回文件的标题和相关段落。先核对类型和内容。若引用指向另一个 PR、无法读取或与行为无关，写明缺口，不能仅凭关闭关键词认定问题已解决。

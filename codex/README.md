@@ -48,14 +48,14 @@ codex --add-dir "$HOME/work-agent-runs"
 
 ```sh
 RUN="logs/pr-explain_$(date +%Y%m%d_%H%M%S)"
-python3 tools/pr_explain.py collect https://github.com/pypa/sampleproject/pull/247 --run "$RUN"
+python3 tools/pr_explain.py collect https://github.com/pypa/sampleproject/pull/247 --run "$RUN" --files 30
 python3 tools/pr_explain.py inspect --run "$RUN" --path src/sample/simple.py --path tests/test_simple.py
 python3 tools/pr_explain.py status --run "$RUN"
 ```
 
 | 任务 | 核验依据 | 断点与回退 |
 | --- | --- | --- |
-| [PR 解读](.agents/skills/pr-explain/SKILL.md) | API 定位 PR 和版本，Git 核验并计算差异。查看 `summary.json` 的共同祖先、head、文件和提交 | `status` 只验本地。重复 `collect` 刷新元数据，版本相同则复用。需要同时保留多个版本时另建 RUN |
-| [GitHub 写入](.agents/skills/repo-write/SKILL.md) | `preview.json` 保存目标、前值、内容和命令，`state.json` 保存状态、回执与读回结果 | 保留原目录，用 `python3 tools/repo_write.py status --run "$RUN"` 续查。结果不明时禁止重发。恢复旧值须单独预览确认 |
+| [PR 解读](.agents/skills/pr-explain/SKILL.md) | API 定位 PR 和版本，Git 核验并计算差异。首屏含文件清单，[长行可分段核对](.agents/skills/pr-explain/references/evidence.md#翻页与续读) | `status` 只验本地。重复 `collect` 刷新元数据，版本相同则复用。需要同时保留多个版本时另建 RUN |
+| [GitHub 写入](.agents/skills/repo-write/SKILL.md) | `preview.json` 保存预览，`state.json` 保存状态与回执，`write-proof.json` 独立核对二者 | 用 `python3 tools/repo_write.py status --run "$RUN"` 续查。[旧记录或冲突](.agents/skills/repo-write/references/request.md#确认与恢复)须人工核查，禁止重发。恢复旧值须单独预览确认 |
 
 每个 RUN 的 `<skill>_YYYYMMDD_HHMMSS.log` 每行是一条 JSON 事件。最近命令的结果、耗时与证据位置另存为 `<skill>.progress.json`。简报记录最后完成的命令，中断后用 status 核对原始状态。预览和 Git 对象可能包含私有内容，保留在受控的本地目录。默认的 `logs/`、`tmp/`、`docs/` 已被 Git 忽略。
