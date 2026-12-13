@@ -1,7 +1,5 @@
 """Run the frozen example suite against a reference and identifiable faulty candidates."""
 
-import hashlib
-import os
 import subprocess
 import sys
 import tempfile
@@ -11,7 +9,7 @@ from pathlib import Path
 from textwrap import dedent
 
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "agent-loop"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "lower_bound" / "acceptance" / "test_acceptance.py"
 
 
 class GeneralizationTest(unittest.TestCase):
@@ -22,12 +20,6 @@ class GeneralizationTest(unittest.TestCase):
         )
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
-        cls.suite = cls.root / "acceptance"
-        cls.suite.mkdir()
-        subprocess.run(
-            [sys.executable, "-I", "-B", str(EXAMPLE / "prepare.py")], check=True,
-            cwd=cls.suite, env=dict(os.environ, WA_ACCEPTANCE=str(cls.suite)),
-        )
 
     def run_candidate(self, source):
         source = dedent(source).strip() + "\n"
@@ -35,8 +27,7 @@ class GeneralizationTest(unittest.TestCase):
         candidate.mkdir()
         (candidate / "search.py").write_text(source)
         return subprocess.run(
-            [sys.executable, "-I", "-B", str(self.suite / "acceptance.py")],
-            env=dict(os.environ, WA_CANDIDATE_SHA=hashlib.sha256(source.encode()).hexdigest()),
+            [sys.executable, "-I", "-B", str(EXAMPLE)],
             cwd=candidate, capture_output=True, text=True, timeout=10,
         )
 

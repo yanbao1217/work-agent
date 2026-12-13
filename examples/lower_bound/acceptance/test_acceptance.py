@@ -1,11 +1,10 @@
 """Count indexed reads so results do not depend on machine speed."""
 
-import json
-import os
 import runpy
+import unittest
+from bisect import bisect_left
 from itertools import combinations_with_replacement
 from operator import index
-from pathlib import Path
 
 
 class CountedSequence:
@@ -64,24 +63,20 @@ def check_contract(search):
     return cases, translations, duplications
 
 
-def main():
-    search = runpy.run_path("search.py")["lower_bound"]
-    cases, translations, duplications = check_contract(search)
-    print(f"oracle cases={cases}, translation checks={translations}, "
-          f"duplication checks={duplications}", flush=True)
+class LowerBound(unittest.TestCase):
+    def test_position(self):
+        search = runpy.run_path("search.py")["lower_bound"]
+        cases, translations, duplications = check_contract(search)
+        print(f"oracle cases={cases}, translation checks={translations}, duplication checks={duplications}")
 
-    baseline = json.loads((Path(__file__).with_name("baseline.json")).read_text())
-    position, reads = measure(search)
-    if position != baseline["position"]:
-        raise AssertionError(f"bench position: expected {baseline['position']}, actual {position}")
-    print(
-        f"candidate={os.environ['WA_CANDIDATE_SHA']} lower_bound(range(1024), 1023) "
-        f"comparison_budget: expected <= {baseline['max_reads']} reads, actual {reads}; "
-        f"bisect_left baseline {baseline['reference_reads']}", flush=True
-    )
-    if reads > baseline["max_reads"]:
-        raise AssertionError(f"comparison_budget exceeded: {reads} indexed reads")
+    def test_reads(self):
+        search = runpy.run_path("search.py")["lower_bound"]
+        expected, reference = measure(bisect_left)
+        position, reads = measure(search)
+        self.assertEqual(position, expected)
+        print(f"comparison_budget: expected <= 11 reads, actual {reads}; bisect_left baseline {reference}")
+        self.assertLessEqual(reads, 11, f"comparison_budget exceeded: {reads} indexed reads")
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main()

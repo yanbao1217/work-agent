@@ -1,0 +1,11 @@
+{
+  "goal": "在 search.py 提供 lower_bound(values, target)，返回非递减整数序列中第一个不小于目标的下标，不存在时返回长度。",
+  "base": "<基线提交完整 SHA>",
+  "acceptance": {
+    "position": "对支持 len 和下标访问的整数序列返回最左插入点，可用作整数索引。覆盖空序列、重复、间隙、区间外和大整数。",
+    "reads": "在 range(1024) 中查找 1023，结果为 1023，索引读取不超过 11 次。"
+  },
+  "constraints": {
+    "scope": "相对基线只允许修改或新增 search.py。"
+  }
+}

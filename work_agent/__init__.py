@@ -1,1 +1,1 @@
-"""Run independent coding and acceptance commands against a pinned Git revision."""
+"""Independent acceptance gates for a committed Git candidate."""

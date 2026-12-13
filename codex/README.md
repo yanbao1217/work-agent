@@ -1,72 +1,49 @@
-# 在 Codex 中运行 work 和 test
+# 从 Codex 使用 work-agent
 
-从本目录启动 Codex。父会话负责派发并续用两个原生子会话。`work` 负责实现和修复，`test` 从初始版本独立准备验收，然后审查每轮固定提交和测试证据。
+在桌面端打开本目录 `codex/`，或在仓库根目录执行 `cd codex && codex`。使用支持原生子智能体的 Codex、Git 与 Python 3.9+。信任你已检查的项目配置后新开会话。目标仓库与临时目录须在授权范围内。跨项目时可用 `codex --add-dir "$HOME/work-agent-runs"` 添加已建好的运行目录。
 
-## 启动
+开发任务会派出 [work](.codex/agents/work.toml) 和 [test](.codex/agents/test.toml)。work 选择实现方式，test 根据契约和基线独立出题，二者可并行。只读提问、PR 解读和 GitHub 元信息操作直接由父会话按[入口规则](AGENTS.md)处理。迁移时保留本目录和同级 `work_agent/`。
 
-需要支持项目自定义 agent 的 Codex、Python 3.9+ 和 Git。在仓库根目录执行下列命令，将 `$HOME/work-agent-runs` 作为运行产物的可写父目录。
+## 任务契约
 
-```sh
-mkdir -p "$HOME/work-agent-runs"
-cd codex
-codex --add-dir "$HOME/work-agent-runs"
-```
+把用户要的结果、阈值来源和不可违反的边界写入外部 `TASK/contract.json`，如[最左插入点示例](../examples/lower_bound/contract.json)。任务资料中不放凭据。
 
-桌面端可将这个 `codex/` 目录作为项目打开，在会话允许写入的位置选择运行目录。Codex 提示项目信任时，检查并信任自己认可的项目配置。角色定义位于 `.codex/agents/`，项目配置启用了多 agent 并允许同时打开两个子会话。新启动的会话会读取这些配置。[自定义 agent 与子会话管理](https://developers.openai.com/codex/subagents) · [项目信任与配置](https://developers.openai.com/codex/config-basic)
-
-## 直接描述任务
-
-| 对 Codex 说 | 执行方式 |
-|---|---|
-| 帮我修复 /path/to/product 的空输入崩溃，空输入应返回空列表。 | 父会话自动派出 work 和 test，整理规格并安排独立验收。 |
-| 帮我解读这个 PR 对调用方的影响，附上 PR 链接。 | 自动选用 `pr-explain`，读取 GitHub 或 GitCode 的 PR 和代码差异。 |
-| 在 owner/repo 建一个 Issue，标题是“空输入崩溃”。 | 自动选用 `repo-write`，展示目标、内容全文、精确命令和可撤性，等你确认后再写入 GitHub。 |
-
-开发任务可直接给出目标仓库和预期行为。已有规格、运行目录、迭代上限时也可一并指定。父会话会创建缺省的规格文件和运行目录。只读提问、PR 解读和仓库元信息操作直接在父会话处理。
-
-两个技能随目录提供，也可在输入框显式使用 `$pr-explain` 和 `$repo-write`。GitHub 公开 PR 支持匿名读取，GitCode 需配置 `GITCODE_TOKEN`，GitHub 写入需已登录且有相应权限的 `gh`。技能依赖同级 `tools/`，迁移时保留整个 `codex/`。首次使用请从本目录新开会话。[技能发现规则](https://developers.openai.com/codex/skills)
-
-如果只需启动两个会话，输入“启动自定义 work 和 test 两个子 agent，先待命”。CLI 可用 `/subagents` 检查实际生成的子会话，后续指令由父会话路由回对应角色。两个子会话继承父会话的权限，工作副本、验收材料与审查副本由控制器分开保存。[Codex 子会话与权限](https://developers.openai.com/codex/subagents)
-
-## 一次运行会留下什么
-
-| 位置 | 内容 |
+| 字段 | 含义 |
 | --- | --- |
-| `RUN/spec`、`RUN/base/` | 此次需求、验收标准以及固定的输入版本 |
-| `RUN/acceptance/` | test 预先准备的用例与基准 |
-| `RUN/work/` | work 的开发副本和本地候选提交 |
-| `RUN/progress.json`、`RUN/native.log` | 最近一次交接摘要与逐阶段 JSONL 记录，含耗时和执行器退出码 |
-| `RUN/report.json` | 当前阶段、候选 SHA、逐轮 diff、原始测试证据、审查结论和反馈的位置 |
+| goal | 一句话说明交付物及可观察行为 |
+| base | 开始时用 `git -C "$REPO" rev-parse HEAD` 确认的完整基线提交号 |
+| acceptance | 至少一条验收要求，每条用唯一 ID 对应非空文本 |
+| constraints | 必须遵守的边界，格式相同。没有时写 `{}` |
 
-日常派工给各阶段命令加 `--brief`，直接读取本次返回的阶段、版本及轮次目录。中断后从本目录执行 `PYTHONPATH=.. python3 -m work_agent native status --output "$RUN" --brief`，只读核对阶段、材料、版本与逐轮证据。去掉 `--brief` 可查看下一步及各证据相对路径。完整派工顺序见[开发流程](native.md)。
+ID 在两组之间不能重名。只有用户明确限定实现方法时才把它作为约束。独立用例放到 `TASK/acceptance/test_acceptance.py`，使用标准库 unittest，可带本地数据夹具。[验收设计表](../testing/README.md#把合同转成可执行的问题)
 
-`test` 可参考同一份[验收设计方法与可运行反例](../testing/README.md)。
+## 验收门禁
 
-### 核对执行证据
+按[命令速查](native.md)运行。REPO 是干净的本地 Git 仓库。候选 HEAD 必须以 base 为祖先。需要保护原项目或尚未获准提交时，在外部独立副本做候选提交，核实纳入的文件。不要把提交前的改动当成已经测过。TASK、REPO、OUT 互不包含，每次测量使用新的 OUT。
 
-每轮比对 candidate、`review-candidate/` 的 HEAD 和 `results.json` 中的提交号。核对退出码、超时标记、`runner.stdout` 的测量值和各条验收依据。用例通过数是 unittest 测试数，一项测试中可以包含多次断言。
+`check` 在提交的独立副本中运行外部测试，默认超时 300 秒，可用 `--timeout` 指定。用例的当前目录是候选根目录，`WA_BASE_SHA`、`WA_CANDIDATE_SHA` 是两处提交号，`WA_SPEC` 和 `WA_ACCEPTANCE` 指向契约与测试快照。接入其他语言时可从 unittest 调用该项目的独立检查并断言退出状态与真实输出。
 
-常规审查在轮次目录执行 `sed -n '/^  "timed_out":/,$p' results.json`。输出是原文件片段，从超时字段到结尾，略去执行命令、工作目录及两个日志路径。逐项与简报及实际快照核对。旧记录、字段不全、格式异常、风险高或有疑点时读整个文件。控制器在判定与恢复时仍核验完整结果、命令、路径与原始证据摘要。
+- 测试失败或执行异常，查看 OUT 中的 `report.json`、`runner.stdout`、`runner.stderr` 和可用的完成回执。保留现场，再按原因决定修复或澄清。不要用改写门槛消除失败。
+- 退出 0 且状态为 `review` 时，test 比对报告、候选 SHA、`candidate.diff`、`completion.json` 和原始输出。逐项核查反例、性能读数及代码约束。用例数不能替代覆盖判断。
 
-新运行的固定执行器只有在用例按计划全部通过时才写出 `completion.json`，记录提交号、计划数、通过数和执行器进度流摘要。控制器核对回执并比较落盘的 `runner.stderr`。当 `tests_passed` 与预期一致且 `stderr_is_progress` 为真时，test 可省去逐行读取成功进度。失败、超时、额外诊断、旧版无回执或有疑点时查原始日志。
-
-零退出且缺少有效回执不能获批。旧 RUN 继续核对其原固定执行器。新判据适用于新 RUN。原始日志和测量始终留存。这些检查可识别意外中断和证据损坏，无法隔离具有相同系统权限的恶意程序。
-
-### 修复后的复审
-
-每轮都保存从基线到本次候选的 `candidate.diff` 并执行全部冻结验收。修复时，若上一候选是当前提交的祖先且两版间补丁非空、字节数更小，审查简报会给出 `delta_from`。同一个 test 已完整审过该 SHA 且保有上下文时，可优先看本轮 `delta.diff`。它覆盖两次测量之间的全部提交。核查旧反馈、上下游影响及每条验收依据。
-
-无增量、会话更换、历史不全、涉及高风险变化或结论不确定时，读完整补丁。若增量证据缺失或损坏，保留现场并停止判定。两份补丁都要在执行测试前固定并在测试后核验。
-
-### 从 test 到 work
-
-test 在本轮目录写一份 UTF-8 的 `decision.json`。只含三个字段，candidate 取实际审查的完整提交号，verdict 为 `pass` 或 `fail`，reason 写具体依据。失败先给足以复现的用例、预期、实际与位置。以下是格式示意。
+test 将结果写入 `OUT/review.json`。下例仅示意字段，须填写实际核对的 SHA、报告文件的 SHA-256 及证据。无法证明的条目写明缺口，verdict 取 `fail`。
 
 ```json
-{"candidate":"<本轮完整 SHA>","verdict":"fail","reason":"search.py 的 lower_bound(range(1024), 1023) 实测读取 1024 次，规格上限为 11 次。"}
+{
+  "candidate": "<候选提交完整 SHA>",
+  "report_sha256": "<check 返回的报告摘要>",
+  "verdict": "pass",
+  "evidence": {
+    "position": "runner.stdout 记录 392 个独立期望及两组各 392 个变换检查。",
+    "reads": "runner.stdout 显示 10 次读取，上限为 11。",
+    "scope": "git diff --name-only 对照基线与候选，仅列出 search.py。"
+  }
+}
 ```
 
-父会话从 RUN 下的轮次目录取该文件，调用 `native decide --review-file`，无需转述意见。控制器检查 SHA、测量与原始证据。录入错误保留审查机会，纠正后可再次判定。只有固定测试和独立审查都通过才能交付。work 先读 `feedback.txt`，需要完整理由时查该轮 `review.json`。旧的 `--candidate`、`--verdict` 和 `--reason-file` 三参数方式仍支持纯文本理由，与新方式互斥。
+`verify` 复核提交、原契约与用例、执行器、回执和证据摘要。全部 ID 要逐一对应。首份有效判定保存在 `decision.json`，重复执行会重新核验。缺审查或证据不符均不放行。只有退出 0 且 `status` 为 `passed` 才可交付对应提交。交付时附版本、证据目录和局限。这不授予合并或推送权限。
+
+续接时保留原路径和解释器，对既有 OUT 重新运行 verify，不能只看历史判定。契约确需修订时记录依据并保留原件，在新目录重测。原生会话负责独立审查者的身份与证据含义。门禁只验证结构、版本和一致性，无法抵御同权限恶意代码或伪造的全套材料。只运行可信代码，不可信任务应使用有权限隔离的执行环境。
 
 ## 复核与续接技能任务
 

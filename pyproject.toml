@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "work-agent-loop"
 version = "0.1.0"
-description = "Coordinate implementation and independent acceptance against pinned Git candidates"
+description = "Measure and verify independent acceptance of a committed Git candidate"
 requires-python = ">=3.9"
 dependencies = []
 
