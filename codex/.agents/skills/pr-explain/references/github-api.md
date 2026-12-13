@@ -12,7 +12,7 @@
 |----|------|----------|----------|
 | 1 | gh CLI | `command -v gh` 且 `gh auth status` 退出码 0 | gh 不存在或未登录 |
 | 2 | REST 匿名 | 公开仓库（默认先试） | 403 且 `X-RateLimit-Remaining: 0`（限速）或确认私有仓 |
-| 3 | REST + token | `GITHUB_TOKEN` / `GH_TOKEN` 存在 | 无 token → AskUserQuestion（现在提供 / 跳过 / 取消） |
+| 3 | REST + token | `GITHUB_TOKEN` / `GH_TOKEN` 存在 | 无 token → 在会话中询问是否本地配置凭据、跳过或取消 |
 | 4 | 纯 git ref | API 整体不可达 | 明示降级："仅代码级解读，无标题/描述等意图信号" |
 
 **公开仓 token 缺失永不阻塞**：匿名限速 60 次/小时，单次解读 3~4 次调用足够。
@@ -21,7 +21,7 @@
 
 ## 1. gh CLI 路径（若存在）
 
-一次拿全元信息，分页/鉴权/限速全免：
+使用已登录的 gh 获取元信息，提交列表截断时补齐分页：
 
 ```bash
 gh pr view {n} -R {owner}/{repo} --json number,title,body,state,baseRefName,headRefOid,commits
@@ -45,7 +45,7 @@ print('state:', d.get('state'), '| merged:', d.get('merged'))
 print('head:', d.get('head',{}).get('ref'), d.get('head',{}).get('sha'))
 print('base:', d.get('base',{}).get('ref'))
 print('author:', d.get('user',{}).get('login'))
-print('body:', (d.get('body') or '')[:800])
+print('body:', d.get('body') or '')
 "
 ```
 
@@ -80,7 +80,7 @@ curl -sS "https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}"
 | 状态码 | 含义 | 处理方式 |
 |--------|------|----------|
 | 401 | token 无效 | 换 token 或降级匿名 |
-| 403 | 限速 **或** 私有仓无权限 | 看 `X-RateLimit-Remaining` 响应头：为 0 → 限速，等 1 小时或用 token；非 0 → 大概率私有仓/权限问题，走降级链第 3 级询问 token |
+| 403 | 限速 **或** 私有仓无权限 | 看 `X-RateLimit-Remaining` 响应头：为 0 → 限速，等 1 小时或用 token；非 0 → 大概率私有仓/权限问题，走降级链第 3 级提示在本地配置凭据 |
 | 404 | 不存在 **或** 匿名看私有仓 | 先确认编号；若已知是私有仓，直接走 token 分支 |
 
 **鉴权方式**（与 GitCode 不同）：
@@ -102,7 +102,7 @@ gh pr view $PR -R $OWNER/$REPO --json number,title,body,state,baseRefName,headRe
 curl -sS "https://api.github.com/repos/$OWNER/$REPO/pulls/$PR" ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"}
 
 # REST PR commits（分页）
-curl -sS "https://api.github.com/repos/$OWNER/$REPO/pulls/$PR/commits?per_page=100&page=1" 
+curl -sS "https://api.github.com/repos/$OWNER/$REPO/pulls/$PR/commits?per_page=100&page=1"
 
 # 关联 Issue
 curl -sS "https://api.github.com/repos/$OWNER/$REPO/issues/$ISSUE" ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"}

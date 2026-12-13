@@ -39,7 +39,7 @@ print('state:', d.get('state'), '| mergeable:', d.get('mergeable'))
 print('head:', d.get('head',{}).get('ref'), d.get('head',{}).get('sha'))
 print('base:', d.get('base',{}).get('ref'))
 print('author:', d.get('user',{}).get('login'))
-print('body:', (d.get('body') or '')[:800])
+print('body:', (d.get('body') or ''))
 "
 ```
 
@@ -83,8 +83,8 @@ curl -sS --max-time 30 "https://api.gitcode.com/api/v5/repos/{owner}/{repo}/pull
 | 状态码 | 说明 | 处理方式 |
 |--------|------|----------|
 | 200 | 成功 | 正常处理响应 |
-| 401 | Token 无效或过期 | 重新走 env-check 的"询问用户提供新 token"分支 |
-| 403 | 无权限访问 | 多半是私有仓库，询问用户 token；若确认 token 有效则检查权限范围 |
+| 401 | Token 无效或过期 | 重新走 env-check 的"请用户更新本地凭据"分支 |
+| 403 | 无权限访问 | 多半是私有仓库，核对本地凭据；若确认 token 有效则检查权限范围 |
 | 404 | 资源不存在 | 确认 owner/repo/编号是否正确 |
 | 429 | 请求频率限制 | 等待后重试 |
 

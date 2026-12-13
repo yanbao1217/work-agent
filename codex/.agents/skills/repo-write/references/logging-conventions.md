@@ -1,6 +1,6 @@
 # 日志记录规范（repo-write）
 
-repo-write skill 的日志命名和记录要求。基础规范同项目根 CLAUDE.md，本文件只列差异与特有要求。
+repo-write skill 的日志命名和记录要求。基础规范同Codex 项目目录 AGENTS.md，本文件只列差异与特有要求。
 
 ---
 
@@ -32,14 +32,14 @@ logs/{task_type}_{YYYYMMDD}_{HHMMSS}.log
 ### "工具调用"章注意
 
 - 写命令必须完整记录（这是审计线索）
-- **因此命令中不得出现 token**：统一走 gh / gh api（token 由 gh 凭证管理，天然不出现在命令行）；curl 兜底时 token 只从环境变量展开进 header，日志记录时脱敏为 `{token已脱敏}`
+- **因此命令中不得出现 token**：统一走 gh / gh api（token 由 gh 凭证管理，天然不出现在命令行）
 
 ---
 
 ## 日志自检（任务结束前执行）
 
 ```bash
-grep -nEi 'gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|Bearer ' logs/repo-write_*.log
+grep -lEi 'gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|Bearer ' logs/repo-write_*.log
 ```
 
 输出应为空；非空则说明 token 泄漏，立即修日志并排查来源。
@@ -48,6 +48,6 @@ grep -nEi 'gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|Bearer ' logs/repo-write_*.log
 
 ## 注意事项
 
-- 日志保存在项目根目录 `logs/` 目录下（已 gitignore，不上传）
-- 完整日志规范见项目根 `CLAUDE.md`
+- 日志保存在Codex 项目目录 `logs/` 目录下（已 gitignore，不上传）
+- 完整日志规范见Codex 项目目录 `AGENTS.md`
 - token 一律不写入日志明文，只记录"已获取（来源：gh 登录态）"

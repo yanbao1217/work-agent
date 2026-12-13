@@ -1,0 +1,8 @@
+{
+  "test_command": ["python3", "-I", "-B", "{config_dir}/prepare.py"],
+  "work_command": ["python3", "-I", "-B", "{config_dir}/work.py"],
+  "runner_command": ["python3", "-I", "-B", "-c", "import os, runpy; runpy.run_path(os.path.join(os.environ['WA_ACCEPTANCE'], 'acceptance.py'), run_name='__main__')"],
+  "review_command": ["python3", "-I", "-B", "{config_dir}/review.py"],
+  "max_iterations": 2,
+  "timeout_seconds": 30
+}

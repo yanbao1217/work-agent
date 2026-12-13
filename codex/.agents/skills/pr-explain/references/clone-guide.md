@@ -29,7 +29,7 @@
 6. 读取文件（功能解读用，PR 版与 base 版对照）
    └── git show pr_{n}:{file_path}
    └── git show base_branch:{file_path}
-   └── 或直接 Read 工作目录文件（已 checkout pr_{n}）
+   └── 或直接读取工作目录文件（已 checkout pr_{n}）
 ```
 
 **base_ref 来源**：优先用 Step 2 API 返回的 `base.ref`；API 不可用时 `git remote show origin` 的 HEAD 分支兜底。
@@ -88,4 +88,4 @@ git -c http.proxy= -c https.proxy= clone --depth=500 https://github.com/{owner}/
 
 - ❌ 用 API（`contents/`、`git/blobs/`、`raw.` 域名）逐文件取内容——缺上下文、行号可能与 PR 分支不一致、大量请求浪费限速额度
 - ❌ GitCode 克隆不处理代理直接跑（环境有代理时会卡死）
-- ❌ 从 diff 输出推算行号——读文件用 Read 工具或 `git show`，行号才可靠
+- ❌ 从 diff 输出推算行号——读文件用 带行号的文件读取命令或 `git show`，行号才可靠

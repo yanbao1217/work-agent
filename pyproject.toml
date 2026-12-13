@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "work-agent-loop"
+version = "0.1.0"
+description = "Coordinate implementation and independent acceptance against pinned Git candidates"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+work-agent = "work_agent.__main__:main"
+
+[tool.setuptools]
+packages = ["work_agent"]
