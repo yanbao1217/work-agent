@@ -24,7 +24,7 @@ codex --add-dir "$HOME/work-agent-runs"
 
 开发任务可直接给出目标仓库和预期行为。已有规格、运行目录、迭代上限时也可一并指定。父会话会创建缺省的规格文件和运行目录。只读提问、PR 解读和仓库元信息操作直接在父会话处理。
 
-两个技能随目录提供，也可在输入框显式使用 `$pr-explain` 和 `$repo-write`。GitHub 公开 PR 支持匿名读取，GitCode 需配置 `GITCODE_TOKEN`，GitHub 写入需已登录且有相应权限的 `gh`。技能在本目录的 `docs/`、`logs/`、`tmp/` 下按需保存报告、日志和临时文件。首次使用请从本目录新开会话。[技能发现规则](https://developers.openai.com/codex/skills)
+两个技能随目录提供，也可在输入框显式使用 `$pr-explain` 和 `$repo-write`。GitHub 公开 PR 支持匿名读取，GitCode 需配置 `GITCODE_TOKEN`，GitHub 写入需已登录且有相应权限的 `gh`。技能依赖同级 `tools/`，迁移时保留整个 `codex/`。首次使用请从本目录新开会话。[技能发现规则](https://developers.openai.com/codex/skills)
 
 如果只需启动两个会话，输入“启动自定义 work 和 test 两个子 agent，先待命”。CLI 可用 `/subagents` 检查实际生成的子会话，后续指令由父会话路由回对应角色。两个子会话继承父会话的权限，工作副本、验收材料与审查副本由控制器分开保存。[Codex 子会话与权限](https://developers.openai.com/codex/subagents)
 
@@ -37,6 +37,24 @@ codex --add-dir "$HOME/work-agent-runs"
 | `RUN/work/` | work 的开发副本和本地候选提交 |
 | `RUN/report.json` | 当前阶段、候选 SHA、逐轮 diff、原始测试证据、审查结论和反馈的位置 |
 
-完整的派工顺序与 CLI 参数见 [协调者说明](AGENTS.md)。验收失败时，父会话把本轮反馈交还原 work 会话；修复后的新候选重新测量，并交还原 test 会话复审。
+完整的派工顺序与 CLI 参数见 [开发流程](native.md)。验收失败时，父会话把本轮反馈交还原 work 会话；修复后的新候选重新测量，并交还原 test 会话复审。
 
 `test` 可参考同一份[验收设计方法与可运行反例](../testing/README.md)。
+
+## 复核与续接技能任务
+
+在本目录运行，使用 Python 3.9+ 和支持文件锁的 macOS 或 Linux。每项任务分配独立的 RUN，工具会创建目录。下面的例子只读取公开 PR。
+
+```sh
+RUN="logs/pr-explain_$(date +%Y%m%d_%H%M%S)"
+python3 tools/pr_explain.py collect https://github.com/pypa/sampleproject/pull/247 --run "$RUN"
+python3 tools/pr_explain.py inspect --run "$RUN" --path src/sample/simple.py
+python3 tools/pr_explain.py status --run "$RUN"
+```
+
+| 任务 | 核验依据 | 断点与回退 |
+| --- | --- | --- |
+| [PR 解读](.agents/skills/pr-explain/SKILL.md) | API 定位 PR 和版本，Git 核验并计算差异。查看 `summary.json` 的共同祖先、head、文件和提交 | `status` 只验本地。重复 `collect` 刷新元数据，版本相同则复用。需要同时保留多个版本时另建 RUN |
+| [GitHub 写入](.agents/skills/repo-write/SKILL.md) | `preview.json` 保存目标、前值、内容和命令，`state.json` 保存状态、回执与读回结果 | 保留原目录，用 `python3 tools/repo_write.py status --run "$RUN"` 续查。结果不明时禁止重发。恢复旧值须单独预览确认 |
+
+每个 RUN 的 `<skill>_YYYYMMDD_HHMMSS.log` 每行是一条 JSON 事件。用时间、阶段、摘要或版本定位证据，日志不重复存放全文。预览和 Git 对象可能包含私有内容，保留在受控的本地目录。默认的 `logs/`、`tmp/`、`docs/` 已被 Git 忽略。

@@ -89,45 +89,10 @@ $repo-write 给 https://github.com/{owner}/{repo}/pull/12 评论：已验证通�
 $repo-write 把 {PR 链接} 的标题改成 xxx / 关闭这个 PR / 给它打上 bug 标签
 ```
 
-功能矩阵：
+`repo-write` 仅支持 GitHub 单对象的 Issue 创建、评论、PR 元信息、状态和已有标签。完整范围和回退条件见[请求字段](codex/.agents/skills/repo-write/references/request.md)。每次写入前须展示目标、发布内容全文、精确命令与可撤性，并获得本次预览的用户确认。读回不符或连接中断时只读复核。禁止合并、推送代码、批量写、删除分支或仓库。
 
-| 操作 | 说明 | 可撤性 |
-|------|------|--------|
-| 创建 Issue | 标题/正文/标签/指派 | 半可撤（可关闭，编号不回收） |
-| 评论（PR/Issue） | 长正文自动走文件，防转义 | 可删除 |
-| 编辑 PR 元信息 | 标题/描述/base 分支（旧值→新值对照） | 可改回 |
-| PR/Issue 状态 | 关闭/重开/draft 转正 | 可逆（转正除外） |
-| 打/移除标签 | PR 与 Issue | 可移除 |
+### 证据与环境
 
-**安全机制**：每次写操作前展示五要素预览（目标仓库 / 对象 / 操作 / 将发布内容全文 / 精确命令 + 可撤性）并经用户确认；一次确认只覆盖一个对象的一个操作，禁止批量；失败不自动重试（防重复创建）。
-
-### 输出
-
-1. **会话内展示**（pr-explain）：一句话概述 + "修改点 → 功能"对照表 + 按功能分组解读 + 影响面
-2. **落盘文档**（pr-explain，确认后）：`codex/docs/pr-explain-{platform}-{repo}-{n}.md`
-3. **操作回执**（repo-write）：对象 URL + 读回核对结果
-4. **过程日志**（两者）：`codex/logs/{skill}_{YYYYMMDD}_{HHMMSS}.log`
-
-### 前置条件
-
-| 项 | 说明 |
-|----|------|
-| `GITCODE_TOKEN` | pr-explain 解读 GitCode PR 时必需 |
-| gh CLI（已登录，scopes 含 `repo`） | repo-write 必需；pr-explain 解读 GitHub PR 时可选（有则不受匿名限速） |
-| `GITHUB_TOKEN` | 可选。GitHub 公开仓库可匿名读取（限速 60 次/小时） |
-| git / curl / python3 | 必需 |
-
-代理环境（http_proxy）已适配：GitCode 克隆自动直连，GitHub 自动走代理。
-
-### 支持
-
-- **pr-explain 平台**：GitCode（`/pull/`、`/pulls/`、`/merge_requests/`）+ GitHub（`/pull/{n}`）
-- **repo-write 平台**：仅 GitHub
-- **大 PR**：≤30 文件全量分析；31~100 核心深读+测试聚合；>100 目录级分层并注明深读范围
-
-### 限制
-
-按 skill 分级：
-
-- **pr-explain 只读**：不评论、不更新 PR、不做任何远程写操作
-- **repo-write 受控写**：仅 GitHub 元信息层操作；**不合并 PR、不推送代码、不批量操作、不删除分支或仓库**；每次写操作必须预览确认
+- `pr-explain` 只读远端。GitHub 公开仓库可匿名读取，也支持已登录的 `gh`、`GH_TOKEN` 或 `GITHUB_TOKEN`。GitCode 需在本地配置 `GITCODE_TOKEN`。Git 拉取还需相应仓库的访问权限。
+- `repo-write` 需要已登录的 `gh` 和特定操作所需的 GitHub 权限。摘要用于绑定预览，用户在会话中的明确回复提供授权。
+- 同意保存时，PR 解读文档默认放在 `codex/docs/pr-explain/<平台>/<所有者>/<仓库>/<编号>/<head SHA>.md`。两项技能的状态和结构化日志默认放在 `codex/logs/<任务>_<时间戳>/`。详见[复核与续接](codex/README.md#复核与续接技能任务)和[回归验证](testing/README.md#技能回归与成本对照)。

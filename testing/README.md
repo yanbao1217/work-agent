@@ -41,3 +41,20 @@ python3 -B -m unittest discover -s tests -p test_agent_loop.py -v
 ```
 
 新增任务时，先记录需求条款、合法域、边界、独立期望值和有依据的变换。任务具有随机或性能因素时，再记录种子、输入规模、环境、度量单位和阈值来源。为高风险条款植入一个代表性错误，复跑验收并留下具体反例。真实运行的失败反馈应包含候选 SHA、复现命令、输入、预期与实际值，以及可复查的原始执行证据。
+
+## 技能回归与成本对照
+
+在仓库根目录运行。技能运行和离线回归只需 Python 标准库、Git 和本地文件锁。离线测试使用合成 Git 历史与模拟 `gh`，不会向远端写入。
+
+```sh
+python3 -B -m unittest discover -s tests -v
+python3 testing/skill_cost.py --base 702a394
+# 可选，在已有 tiktoken 的环境中使用同一词表对照，首次加载词表可能联网
+python3 testing/skill_cost.py --base 702a394 --tokens
+```
+
+将 `--base` 换成要对照的提交。默认单位为字符，`--tokens` 用 o200k_base 对每份文件独立分词后求和。router 指 `codex/AGENTS.md`，两个技能指标对应各自的 `SKILL.md`，development 包含按需读取的开发流程。计量范围不含运行时工具、对话、按需参考资料和模型输出。
+
+真实任务复测可按[只读示例](../codex/README.md#复核与续接技能任务)连续采集同一 PR 两次，记录版本、耗时和 `reused`。对照 GitHub 的 PR 详情、文件和提交清单，核验 base/head、文件状态、改动行数与完整提交 SHA。若上游发生变化，先重新固定版本。用 `inspect` 抽查实现与测试是否支持报告中的行为。写入类改动只使用模拟服务回放，检查实际写调用次数、回执、读回、错误与日志。用同一输入比较，保留失败样本。
+
+本次实测的一个反例见 [sampleproject #247](https://github.com/pypa/sampleproject/pull/247)，固定 head 为 `76241e3c41ce943ce61dce93c9d02f368508aef8`。描述关联了 [Issue #1](https://github.com/pypa/sampleproject/issues/1)，该事项讨论版本号读取。这个版本实际修改了 `add_one` 对数字字符串的转换并增加了相应测试。若解读声称解决了版本号读取问题，就应判为错误。上游 PR 内容会变化，复测先核对版本。
