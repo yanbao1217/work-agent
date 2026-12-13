@@ -121,11 +121,16 @@ def snapshot(directory, number):
     return git(directory, "rev-parse", "HEAD")
 
 
+def export_patch(repo, before, after, path):
+    with path.open("wb") as diff:
+        git(repo, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+            "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--", output=diff)
+
+
 def pin_candidate(work, base, number, changes, candidate):
     revision = snapshot(work, number)
     git(work, "merge-base", "--is-ancestor", base, revision)
-    with changes.open("wb") as diff:
-        git(work, "diff", "--binary", "--no-ext-diff", "--no-textconv", base, revision, "--", output=diff)
+    export_patch(work, base, revision, changes)
     checkout(work, candidate, revision)
     return revision
 

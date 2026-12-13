@@ -38,9 +38,35 @@ codex --add-dir "$HOME/work-agent-runs"
 | `RUN/progress.json`、`RUN/native.log` | 最近一次交接摘要与逐阶段 JSONL 记录，含耗时和执行器退出码 |
 | `RUN/report.json` | 当前阶段、候选 SHA、逐轮 diff、原始测试证据、审查结论和反馈的位置 |
 
-原生任务中断后，从本目录执行 `PYTHONPATH=.. python3 -m work_agent native status --output "$RUN"`，只读核对阶段、材料、版本与逐轮证据。结果给出下一步和证据相对路径。日常交接先读 progress.json，需要复现时读完整日志。完整派工顺序见[开发流程](native.md)。
+日常派工给各阶段命令加 `--brief`，直接读取本次返回的阶段、版本及轮次目录。中断后从本目录执行 `PYTHONPATH=.. python3 -m work_agent native status --output "$RUN" --brief`，只读核对阶段、材料、版本与逐轮证据。去掉 `--brief` 可查看下一步及各证据相对路径。完整派工顺序见[开发流程](native.md)。
 
 `test` 可参考同一份[验收设计方法与可运行反例](../testing/README.md)。
+
+### 核对执行证据
+
+每轮比对 candidate、`review-candidate/` 的 HEAD 和 `results.json` 中的提交号。核对退出码、超时标记、`runner.stdout` 的测量值和各条验收依据。用例通过数是 unittest 测试数，一项测试中可以包含多次断言。
+
+常规审查在轮次目录执行 `sed -n '/^  "timed_out":/,$p' results.json`。输出是原文件片段，从超时字段到结尾，略去执行命令、工作目录及两个日志路径。逐项与简报及实际快照核对。旧记录、字段不全、格式异常、风险高或有疑点时读整个文件。控制器在判定与恢复时仍核验完整结果、命令、路径与原始证据摘要。
+
+新运行的固定执行器只有在用例按计划全部通过时才写出 `completion.json`，记录提交号、计划数、通过数和执行器进度流摘要。控制器核对回执并比较落盘的 `runner.stderr`。当 `tests_passed` 与预期一致且 `stderr_is_progress` 为真时，test 可省去逐行读取成功进度。失败、超时、额外诊断、旧版无回执或有疑点时查原始日志。
+
+零退出且缺少有效回执不能获批。旧 RUN 继续核对其原固定执行器。新判据适用于新 RUN。原始日志和测量始终留存。这些检查可识别意外中断和证据损坏，无法隔离具有相同系统权限的恶意程序。
+
+### 修复后的复审
+
+每轮都保存从基线到本次候选的 `candidate.diff` 并执行全部冻结验收。修复时，若上一候选是当前提交的祖先且两版间补丁非空、字节数更小，审查简报会给出 `delta_from`。同一个 test 已完整审过该 SHA 且保有上下文时，可优先看本轮 `delta.diff`。它覆盖两次测量之间的全部提交。核查旧反馈、上下游影响及每条验收依据。
+
+无增量、会话更换、历史不全、涉及高风险变化或结论不确定时，读完整补丁。若增量证据缺失或损坏，保留现场并停止判定。两份补丁都要在执行测试前固定并在测试后核验。
+
+### 从 test 到 work
+
+test 在本轮目录写一份 UTF-8 的 `decision.json`。只含三个字段，candidate 取实际审查的完整提交号，verdict 为 `pass` 或 `fail`，reason 写具体依据。失败先给足以复现的用例、预期、实际与位置。以下是格式示意。
+
+```json
+{"candidate":"<本轮完整 SHA>","verdict":"fail","reason":"search.py 的 lower_bound(range(1024), 1023) 实测读取 1024 次，规格上限为 11 次。"}
+```
+
+父会话从 RUN 下的轮次目录取该文件，调用 `native decide --review-file`，无需转述意见。控制器检查 SHA、测量与原始证据。录入错误保留审查机会，纠正后可再次判定。只有固定测试和独立审查都通过才能交付。work 先读 `feedback.txt`，需要完整理由时查该轮 `review.json`。旧的 `--candidate`、`--verdict` 和 `--reason-file` 三参数方式仍支持纯文本理由，与新方式互斥。
 
 ## 复核与续接技能任务
 

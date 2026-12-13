@@ -1,6 +1,8 @@
 """Exercise persisted handoffs between independent invocations of the native CLI."""
 
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -8,6 +10,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +54,13 @@ class NativeStagesTest(unittest.TestCase):
             cwd=ROOT, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, expected, result.stderr)
+        if "--brief" in args:
+            if expected == 2:
+                self.assertFalse(result.stdout.strip(), "invalid evidence must not produce a handoff")
+                return None
+            return json.loads(result.stdout)
+        if name != "status" and expected != 2:
+            self.assertEqual(Path(result.stdout.strip()), (self.output / "report.json").resolve())
         return json.loads((self.output / "report.json").read_text())
 
     def prepare(self, *, iterations=2, timeout=10, suite=ACCEPTANCE):
@@ -83,6 +93,283 @@ class NativeStagesTest(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             return result.stderr
         return json.loads(result.stdout)
+
+    def test_brief_handoff_from_current_stage_and_verified_recovery(self):
+        initial = self.stage("init", "--repo", self.repo, "--spec", self.spec, "--brief")
+        base = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(initial, {"phase": "prepare", "base": base})
+        suite = self.output / "acceptance"
+        (suite / "test_acceptance.py").write_text(dedent(ACCEPTANCE))
+        (suite / "cases.json").write_text("[[-3, 3]]")
+        self.assertEqual(self.stage("freeze", "--brief"), {"phase": "work", "base": base})
+        reason = self.root / "reason.txt"
+        reason.write_text("Compared pinned tests and review checkout.")
+        for index, expr in enumerate(("value", "abs(value)"), 1):
+            self.implement(expr)
+            measured = self.stage("measure", "--brief")
+            folder = self.output / measured["round"]
+            raw = json.loads((folder / "results.json").read_text())
+            facts = {"round": f"iteration-{index:03d}", "candidate": raw["candidate"]}
+            self.assertEqual(measured, dict(facts, phase="review", runner_exit_code=2 - index, timed_out=False))
+            progress = self.output / "progress.json"
+            progress.write_text('{"phase":"complete","status":"passed"}')
+            self.assertEqual(self.stage("status", "--brief"), measured)
+            self.assertEqual(json.loads(progress.read_text())["phase"], "complete")
+            decision = self.stage("decide", "--candidate", raw["candidate"], "--verdict", "pass",
+                                  "--reason-file", reason, "--brief")
+            if index == 1:
+                self.assertEqual(decision, dict(facts, phase="work"))
+                self.assertTrue((folder / "feedback.txt").is_file())
+            else:
+                self.assertEqual(decision, dict(facts, phase="complete", status="passed"))
+                self.assertEqual(self.stage("status", "--brief"), decision)
+                (folder / "runner.stderr").write_text("changed evidence")
+                self.stage("status", "--brief", expected=2)
+
+    def test_retry_delta_reconstructs_tree_and_binds_source(self):
+        self.prepare()
+        work = self.output / "work"
+        git = ["git", "-C", str(work)]
+        (work / "stable").write_text("stable content\n" * 300)
+        (work / "old.bin").write_bytes(bytes(range(256)))
+        (work / "remove").write_text("remove this")
+        self.implement("value")
+        initial = self.stage("measure", "--brief")
+        previous = initial["candidate"]
+        self.assertNotIn("delta_from", initial)
+        self.assertFalse((self.output / initial["round"] / "delta.diff").exists())
+        self.decide(previous, "fail")
+
+        (work / "old.bin").rename(work / "renamed.bin")
+        (work / "remove").unlink()
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgSign=false", "commit", "-qm", "Intermediate change"], check=True)
+        self.implement("abs(value)")
+        (work / "added.bin").write_bytes(b"new\x00binary")
+        measured = self.stage("measure", "--brief")
+        folder = self.output / measured["round"]
+        delta = folder / "delta.diff"
+        self.assertEqual(measured["delta_from"], previous)
+        self.assertEqual(self.stage("status", "--brief"), measured)
+        self.assertLess(delta.stat().st_size, (folder / "candidate.diff").stat().st_size)
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.root / "patch-index"))
+        subprocess.run([*git, "read-tree", previous], env=env, check=True)
+        subprocess.run([*git, "apply", "--cached", "--binary", str(delta)], env=env, check=True)
+        self.assertEqual(subprocess.check_output([*git, "write-tree"], env=env),
+                         subprocess.check_output([*git, "rev-parse", measured["candidate"] + "^{tree}"]))
+
+        original = delta.read_bytes()
+        delta.unlink()
+        self.stage("status", "--brief", expected=2)
+        delta.write_bytes(original)
+        top, local = self.output / "report.json", folder / "report.json"
+        saved = {p: p.read_bytes() for p in (top, local)}
+        for source in ("0" * len(previous), None):
+            report = json.loads(saved[top])
+            entry = report["iterations"][-1]
+            if source:
+                entry["delta_from"] = source
+            else:
+                del entry["delta_from"]
+            top.write_text(json.dumps(report))
+            local.write_text(json.dumps(entry))
+            self.stage("status", "--brief", expected=2)
+        for path, raw in saved.items():
+            path.write_bytes(raw)
+        self.assertEqual(self.stage("status", "--brief"), measured)
+        delta.write_bytes(original + b"changed")
+        self.assertEqual(self.decide(measured["candidate"], expected=2)["status"], "error")
+        self.assertFalse((folder / "review.json").exists())
+
+    def test_no_delta_for_empty_fork_or_larger_patch(self):
+        for scenario in ("empty", "fork", "larger"):
+            with self.subTest(scenario=scenario):
+                self.output = self.root / scenario
+                self.prepare()
+                self.implement("abs(value)")
+                work = self.output / "work"
+                large = work / "large"
+                large.write_text("large fixture\n" * 100)
+                first = self.stage("measure")
+                self.decide(first["candidate"], "fail")
+                if scenario == "fork":
+                    subprocess.run(["git", "-C", str(work), "checkout", "--quiet", "--detach", first["base"]], check=True)
+                    self.implement("value")
+                elif scenario == "larger":
+                    large.unlink()
+                second = self.stage("measure", "--brief")
+                self.assertNotIn("delta_from", second)
+                self.assertFalse((self.output / second["round"] / "delta.diff").exists())
+                self.assertEqual(self.stage("status", "--brief"), second)
+
+    def test_test_process_cannot_replace_git_patch_before_review(self):
+        for number, filename in ((1, "candidate.diff"), (2, "delta.diff")):
+            with self.subTest(filename=filename):
+                self.output = self.root / filename
+                self.prepare(suite=f"""
+                    import os, unittest
+                    from pathlib import Path
+                    class Runner(unittest.TestCase):
+                        def test_write(self):
+                            if os.environ['WA_ITERATION'] == '{number}':
+                                (Path.cwd().parent / '{filename}').write_text("unrelated patch")
+                """)
+                self.implement("value")
+                if number == 2:
+                    (self.output / "work" / "stable").write_text("stable fixture\n" * 100)
+                    first = self.stage("measure", "--brief")
+                    self.decide(first["candidate"], "fail")
+                    self.implement("abs(value)")
+                report = self.stage("measure", expected=2)
+                self.assertEqual(report["status"], "error")
+                self.assertIn("patch changed", report["error"])
+                self.decide(report["candidate"], expected=2)
+                self.assertFalse((self.output / f"iteration-{number:03d}" / "review.json").exists())
+
+    def test_review_file_validates_before_decision_and_preserves_complete_reason(self):
+        self.prepare(iterations=2)
+        self.implement("value")
+        previous = self.stage("measure")["candidate"]
+        first = self.output / "iteration-001" / "decision.json"
+        first.write_text(json.dumps(dict(candidate=previous, verdict="pass", reason="reviewed the code")))
+        self.assertEqual(self.stage("decide", "--review-file", first, "--brief")["phase"], "work")
+        self.implement("abs(value)")
+        measured = self.stage("measure")
+        sha = measured["candidate"]
+        folder = self.output / "iteration-002"
+        path = folder / "decision.json"
+        good = dict(candidate=sha, verdict="pass", reason="independently checked")
+        before = {p: p.read_bytes() for p in (self.output / "report.json", self.output / "progress.json",
+                                              folder / "report.json", folder / "results.json")}
+        for invalid in ([], {}, dict(good, candidate=previous), dict(good, verdict=True),
+                        dict(good, reason=None), dict(good, reason=" \n"), dict(good, extra="ignored")):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps(invalid))
+                self.stage("decide", "--review-file", path, expected=2)
+        path.write_text('{"verdict":"fail",' + json.dumps(good)[1:])
+        self.stage("decide", "--review-file", path, expected=2)
+        path.write_text("[")
+        self.stage("decide", "--review-file", path, expected=2)
+        for bad in (dict(good, verdict="fail"), dict(good, candidate=previous)):
+            path.write_text(json.dumps(bad))
+            self.stage("decide", "--candidate", sha, "--verdict", "pass", "--reason-file", path, expected=2)
+        path.write_text(json.dumps(good))
+        for extra in (("--verdict", "fail"), ("--reason-file", path), ("--candidate", sha)):
+            self.stage("decide", "--review-file", path, *extra, expected=2)
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        self.assertFalse((folder / "review.json").exists())
+        self.assertFalse((folder / "feedback.txt").exists())
+
+        secret = "test-review-credential"
+        reason = f"Review {sha}. {secret}. Comparison threshold needs a fix. " + "x" * 700
+        path.write_text(json.dumps(dict(good, verdict="fail", reason=reason)))
+        with patch.dict(os.environ, {"EXAMPLE_TOKEN": secret}):
+            final = self.stage("decide", "--review-file", path, "--brief", expected=1)
+        self.assertEqual(final["status"], "failed")  # A green runner cannot override a review veto.
+        self.assertEqual(json.loads((folder / "review.json").read_text())["reason"], reason.replace(secret, "[REDACTED]"))
+        feedback = (folder / "feedback.txt").read_text()
+        self.assertEqual(feedback.count(sha), 1)
+        self.assertNotIn(secret, feedback)
+        self.assertIn("threshold needs a fix", feedback)
+        self.assertIn("review.json", feedback)
+        self.assertEqual(self.status()["status"], "failed")
+
+    def test_completion_receipt_distinguishes_verbose_progress_from_test_diagnostics(self):
+        for diagnostics in (False, True):
+            with self.subTest(diagnostics=diagnostics):
+                self.output = self.root / str(diagnostics)
+                self.prepare(suite=f"""
+                    import os, unittest
+                    class Contract(unittest.TestCase):
+                        def test_stdout(self):
+                            print("application output")
+                        def test_stderr(self):
+                            if {diagnostics}:
+                                os.write(2, b'test_extra (tests.Contract) ... ok\\n')
+                """)
+                entry = self.stage("measure")["iterations"][0]
+                result = entry["runner"]
+                self.assertEqual(result["tests_passed"], 2)
+                self.assertIs(result["stderr_is_progress"], not diagnostics)
+                self.assertIn("application output", Path(result["stdout"]).read_text())
+                stderr = Path(result["stderr"]).read_bytes()
+                self.assertEqual(b"test_extra" in stderr, diagnostics)
+                receipt_file = Path(entry["directory"]) / "completion.json"
+                original = receipt_file.read_bytes()
+                receipt = json.loads(original)
+                self.assertEqual((receipt["candidate"], receipt["planned"], receipt["passed"]), (entry["candidate"], 2, 2))
+                self.assertEqual(receipt["progress_sha256"] == hashlib.sha256(stderr).hexdigest(), not diagnostics)
+                for key, invalid in (("candidate", "0" * 40), ("planned", 3), ("passed", True), ("progress_sha256", "0" * 64)):
+                    receipt_file.write_text(json.dumps(dict(receipt, **{key: invalid})))
+                    self.stage("status", "--brief", expected=2)
+                receipt_file.write_bytes(original)
+                self.assertEqual(self.status()["phase"], "review")
+                if diagnostics:
+                    receipt_file.unlink()
+                    self.assertEqual(self.decide(entry["candidate"], expected=2)["status"], "error")
+                else:
+                    self.assertEqual(self.decide(entry["candidate"])["status"], "passed")
+                    receipt_file.unlink()
+                    self.stage("status", "--brief", expected=2)
+
+    def test_premature_zero_exit_cannot_be_reviewed_as_success(self):
+        self.prepare()
+        (self.output / "work" / "magnitude.py").write_text("import os\nos._exit(0)\n")
+        report = self.stage("measure", expected=2)
+        self.assertEqual((report["phase"], report["status"]), ("complete", "error"))
+        self.assertIn("completion receipt", report["error"])
+        folder = self.output / "iteration-001"
+        raw = json.loads((folder / "results.json").read_text())
+        self.assertEqual(raw["exit_code"], 0)
+        self.assertNotIn("tests_passed", raw)
+        self.assertFalse((folder / "completion.json").exists())
+        self.decide(report["candidate"], expected=2)
+        self.assertFalse((folder / "review.json").exists())
+
+    def test_incomplete_or_skipped_suite_keeps_failure_repairable(self):
+        for suite in ("""
+            import unittest
+            class Partial(unittest.TestSuite):
+                def countTestCases(self):
+                    return 2
+            def load_tests(loader, tests, pattern):
+                return Partial([unittest.FunctionTestCase(lambda: None)])
+        """, """
+            import unittest
+            class Skipped(unittest.TestCase):
+                @unittest.skip("unavailable")
+                def test_skipped(self): pass
+        """):
+            self.output = self.root / ("partial" if "Partial" in suite else "skip")
+            self.prepare(suite=suite)
+            report = self.stage("measure")
+            result = report["iterations"][0]["runner"]
+            self.assertNotEqual(result["exit_code"], 0)
+            self.assertNotIn("tests_passed", result)
+            self.assertFalse((self.output / "iteration-001" / "completion.json").exists())
+            self.assertEqual(self.decide(report["candidate"])["phase"], "work")
+
+    def test_frozen_legacy_runner_keeps_its_original_evidence_contract(self):
+        self.prepare()
+        report_path = self.output / "report.json"
+        report = json.loads(report_path.read_text())
+        checked = ROOT / "work_agent" / report.pop("runner_script")
+        report_path.write_text(json.dumps(report))
+        self.stage("status", "--brief", expected=2)  # A new runner cannot downgrade by dropping its marker.
+        hashes = report["runner_files_sha256"]
+        del hashes[str(checked)]
+        legacy = checked.with_name("acceptance.py")
+        hashes[str(legacy)] = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        report_path.write_text(json.dumps(report))
+        self.implement("abs(value)")
+        measured = self.stage("measure")
+        result = measured["iterations"][0]["runner"]
+        self.assertEqual(result["argv"][-1], str(legacy))
+        self.assertNotIn("tests_passed", result)
+        self.assertNotIn("stderr_is_progress", result)
+        self.assertEqual(self.decide(measured["candidate"])["status"], "passed")
+        self.assertEqual(self.status()["status"], "passed")
 
     def test_progress_status_events_and_bounded_feedback(self):
         self.prepare(iterations=1, suite="""
@@ -237,10 +524,14 @@ class NativeStagesTest(unittest.TestCase):
 
     def test_changed_frozen_fixture_stops_measurement(self):
         self.prepare()
-        (self.output / "acceptance" / "cases.json").write_text("[]")
+        fixture = self.output / "acceptance" / "cases.json"
+        original = fixture.read_bytes()
+        fixture.write_text("[]")
         final = self.stage("measure", expected=2)
         self.assertEqual((final["phase"], final["status"]), ("complete", "error"))
         self.assertEqual(final["iterations"], [])
+        fixture.write_bytes(original)
+        self.assertEqual(self.stage("status", "--brief"), {"phase": "complete", "status": "error"})
 
     def test_changed_runner_evidence_rejected_at_decision(self):
         self.prepare()
@@ -264,7 +555,9 @@ class NativeStagesTest(unittest.TestCase):
         entry = measured["iterations"][0]
         self.assertEqual(measured["phase"], "review")
         self.assertTrue(entry["runner"]["timed_out"])
+        self.assertIs(self.stage("status", "--brief")["timed_out"], True)
         self.assertIn("entered timed test", Path(entry["runner"]["stdout"]).read_text())
         final = self.decide(measured["candidate"], expected=1)
         self.assertEqual(final["status"], "failed")
+        self.assertEqual(self.stage("status", "--brief")["status"], "failed")
         self.assertIn("timed out", Path(final["iterations"][0]["feedback"]).read_text())

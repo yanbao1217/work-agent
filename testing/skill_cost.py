@@ -20,6 +20,9 @@ def measure(read, count):
     # Older revisions kept the entire developer workflow in AGENTS.md.
     native = "codex/native.md"
     metrics["development"] = router + (count(read(native)) if "(native.md)" in read(ROUTER) else 0)
+    for role in ("work", "test"):
+        metrics[role] = count(read(f"codex/.codex/agents/{role}.toml"))
+    metrics["coordination"] = metrics["development"] + metrics["work"] + metrics["test"]
     return metrics
 
 
