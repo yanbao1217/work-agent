@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -74,8 +75,8 @@ def locked(run):
         yield
 
 
-def event(run, skill, stage, status, **details):
-    """Record concise evidence and stage outcomes. Never copy raw bodies into logs."""
+def event(run, skill, stage, status, *, started=None, **details):
+    """Append a safe event. A timed command outcome also replaces its small progress note."""
     run = Path(run)
     run.mkdir(mode=0o700, parents=True, exist_ok=True)
     now = datetime.now().astimezone()
@@ -83,9 +84,14 @@ def event(run, skill, stage, status, **details):
     path = min(run.glob(f"{skill}_*.log"), default=path)
     record = {"timestamp": now.isoformat(timespec="milliseconds"), "task": run.name,
               "skill": skill, "stage": stage, "status": status, **details}
-    line = json.dumps(clean(record), ensure_ascii=False, separators=(",", ":")) + "\n"
+    if started is not None:
+        record["duration_ms"] = round((time.monotonic() - started) * 1000, 2)
+    record = clean({k: v for k, v in record.items() if v is not None})
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as stream:
         stream.write(line)
         stream.flush()
         os.fsync(stream.fileno())
+    if started is not None:
+        write_json(run / f"{skill}.progress.json", record)

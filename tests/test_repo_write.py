@@ -189,7 +189,32 @@ class RepoWrite(unittest.TestCase):
         preview = self.prepare("comment", kind="pr", number=12, body="one")
         self.cli("apply", "--confirm", preview["digest"], success=False)
         self.cli("apply", "--confirm", preview["digest"], success=False)
-        self.assertEqual(self.cli("status")["status"], "unverified")
+        calls = self.db.with_suffix(".calls")
+        initial = calls.read_bytes()
+        for _ in range(2):
+            state = self.cli("status")
+            self.assertEqual(state["status"], "unverified")
+            self.assertEqual(state["manual_check_url"], "https://github.com/acme/widget/pull/12")
+        self.assertEqual(calls.read_bytes(), initial)
+        self.assertEqual(self.get()["writes"], 1)
+
+    def test_lost_issue_receipt_requires_manual_check_and_has_compact_progress(self):
+        self.put(dict(self.get(), disconnect=True))
+        preview = self.prepare("create-issue", title="private title")
+        progress = self.run_dir / "repo-write.progress.json"
+        self.assertEqual(json.loads(progress.read_text())["digest"], preview["digest"])
+        self.assertNotIn("private title", progress.read_text())
+        self.cli("apply", "--confirm", "wrong", success=False)
+        self.assertEqual(json.loads(progress.read_text())["status"], "error")
+        self.assertGreaterEqual(json.loads(progress.read_text())["duration_ms"], 0)
+        self.cli("apply", "--confirm", preview["digest"], success=False)
+        calls = self.db.with_suffix(".calls").read_bytes()
+        result = self.cli("status")
+        self.assertEqual(result["manual_check_url"], "https://github.com/acme/widget/issues")
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(calls, self.db.with_suffix(".calls").read_bytes())
+        log = next(self.run_dir.glob("repo-write_*.log"))
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1]), json.loads(progress.read_text()))
         self.assertEqual(self.get()["writes"], 1)
 
     def test_wrong_repo_in_receipt_cannot_verify(self):

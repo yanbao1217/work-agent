@@ -9,6 +9,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 from tasklog import clean, event, locked, redact, write_json
@@ -230,19 +231,20 @@ def receipt_number(r, url):
     return number, int(match[2]) if match.lastindex == 2 else None
 
 
+def target_url(r):
+    repo = f"https://github.com/{r['repository']}"
+    if r["operation"] == "create-issue":
+        return repo + "/issues"
+    return f"{repo}/{'pull' if kind_of(r) == 'pr' else 'issues'}/{r['number']}"
+
+
 def verify(preview, state):
     r, expected = preview["request"], preview["expected"]
     op = r["operation"]
     repo = r["repository"]
     if op in ("create-issue", "comment"):
         url = state.get("receipt")
-        if not url:
-            # No receipt can identify the object after a disconnect. Never infer ownership from matching text.
-            if op == "comment":
-                gh("api", f"repos/{repo}/issues/{r['number']}/comments?per_page=5")
-            else:
-                gh("issue", "list", "-R", repo, "--state", "all", "--limit", "5", "--json", "number,url")
-            raise ValueError("no unique write receipt; inspect recent GitHub activity")
+        require(url, "no unique write receipt; inspect GitHub manually, do not resend")
         number, comment_id = receipt_number(r, url)
         if op == "comment":
             obj = query("api", f"repos/{repo}/issues/comments/{comment_id}")
@@ -260,8 +262,7 @@ def verify(preview, state):
             return {"url": url, "id": comment_id, "author": obj["user"]["login"]}
     else:
         number = r["number"]
-        part = "pull" if kind_of(r) == "pr" else "issues"
-        url = f"https://github.com/{repo}/{part}/{number}"
+        url = target_url(r)
     fields = list(expected)
     if "headRefOid" in preview["before"]:
         fields.append("headRefOid")
@@ -272,13 +273,23 @@ def verify(preview, state):
     return {"url": url, "fields": actual}
 
 
+def unverified(run, preview, state, exc):
+    state.update(status="unverified", error=redact(str(exc)))
+    request = preview["request"]
+    if request["operation"] in ("create-issue", "comment") and not state.get("receipt"):
+        # Querying lists cannot establish authorship or identify this specific dispatch.
+        state["manual_check_url"] = target_url(request)
+    write_json(run / "state.json", state)
+    return state
+
+
 def reconcile(run, preview, state):
     try:
         state["verified"] = verify(preview, state)
         state["status"] = "verified"
         state.pop("error", None)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        state.update(status="unverified", error=redact(str(exc)))
+        return unverified(run, preview, state, exc)
     write_json(run / "state.json", state)
     return state
 
@@ -307,6 +318,8 @@ def handle(args, run):
     r = validate(preview["request"])
     require(command(r) == preview["command"], "stored command mismatch")
     if args.stage == "status":
+        if state["status"] == "unverified" and state.get("manual_check_url") and not state.get("receipt"):
+            return state
         if state["status"] in {"executing", "unverified"}:
             return reconcile(run, preview, state)
         return state
@@ -330,9 +343,7 @@ def handle(args, run):
             state["receipt"] = result
         write_json(state_file, state)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        state.update(status="unverified", error=redact(str(exc)))
-        write_json(state_file, state)
-        return state
+        return unverified(run, preview, state, exc)
     return reconcile(run, preview, state)
 
 
@@ -348,11 +359,12 @@ def main():
             sub.add_argument("--confirm", required=True)
     args = parser.parse_args()
     run = args.run.resolve()
+    started = time.monotonic()
     try:
         with locked(run):
             event(run, "repo-write", args.stage, "started")
             output = handle(args, run)
-            event(run, "repo-write", args.stage, output["status"], digest=output["digest"],
+            event(run, "repo-write", args.stage, output["status"], started=started, digest=output["digest"],
                   evidence="preview.json" if args.stage == "prepare" else "state.json",
                   error=output.get("error"))
         # One copy of a long body is sufficient for the full preview. Keep exact fields on disk.
@@ -367,8 +379,8 @@ def main():
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         message = redact(str(exc))
         try:
-            event(run, "repo-write", args.stage, "error", error=message)
-        except OSError:
+            event(run, "repo-write", args.stage, "error", started=started, error=message)
+        except (OSError, ValueError):
             pass
         print(json.dumps({"status": "error", "error": message}, ensure_ascii=False))
         return 2

@@ -174,6 +174,68 @@ class GitCases(unittest.TestCase):
         self.assertFalse(self.collect()["reused"])
         self.assertEqual(self.cli("status")["head_sha"], self.head)
 
+    def test_batch_matches_single_paths_atomically_and_logs_elapsed_time(self):
+        self.collect()
+        paths = ["new\tname\n", "code.py", "-image"]
+        flags = ["--path=" + name for name in paths]
+        expected = [dict(self.cli("inspect", flag), path=name) for name, flag in zip(paths, flags)]
+        self.assertEqual(self.cli("inspect", *flags)["patches"], expected)
+        progress = self.run_dir / "pr-explain.progress.json"
+        outcome = json.loads(progress.read_text())
+        self.assertEqual((outcome["status"], outcome["head"]), ("ok", self.head))
+        self.assertEqual(outcome, self.logs()[-1])
+        self.assertGreaterEqual(outcome["duration_ms"], 0)
+        self.assertNotIn("+value = 1", progress.read_text())
+        for bad in ([flags[0], "--path=missing"], [flags[1], flags[1]],
+                    ["--path=" + str(i) for i in range(pr.MAX_PATHS + 1)]):
+            error = self.cli("inspect", *bad, ok=False)
+            self.assertNotIn("patches", error)
+            self.assertGreaterEqual(self.logs()[-1]["duration_ms"], 0)
+        self.assertEqual(json.loads(progress.read_text())["status"], "error")
+        self.assertEqual(self.cli("status")["head_sha"], self.head)
+
+    def test_inspect_requires_only_selected_binary_blobs(self):
+        self.git("config", "gc.auto", "0")
+        (self.src / "gone.bin").write_bytes(b"\0deleted")
+        original = bytes(range(256)) * 8
+        (self.src / "old.bin").write_bytes(original)
+        base = self.commit("seed binary objects")
+        self.git("branch", "-f", "main", base)
+        (self.src / "gone.bin").unlink()
+        (self.src / "old.bin").rename(self.src / "renamed.bin")
+        (self.src / "renamed.bin").write_bytes(original + b"new tail")
+        (self.src / "added.bin").write_bytes(b"\0added")
+        (self.src / "code.py").write_text("value = 2\n")
+        head = self.commit("add, delete and rename distinct binaries")
+        self.payload["base"]["sha"], self.payload["head"]["sha"] = base, head
+        self.meta.write_text(json.dumps(self.payload))
+        self.collect()
+        rows = {item["path"]: item for item in self.cli("inspect")["files"]}
+        self.assertEqual([rows[p]["status"] for p in ("added.bin", "gone.bin", "renamed.bin")], ["A", "D", "R"])
+        self.assertEqual(rows["renamed.bin"]["old_path"], "old.bin")
+
+        for rev, side, selected in ((head, "added.bin", "added.bin"), (base, "gone.bin", "gone.bin"),
+                                    (base, "old.bin", "renamed.bin"), (head, "renamed.bin", "renamed.bin")):
+            with self.subTest(side=side):
+                args = ("inspect", "--path", "code.py", "--path", selected)
+                self.assertTrue(self.cli(*args)["patches"][1]["binary"])
+                oid = self.git("rev-parse", f"{rev}:{side}")
+                loose = self.src / ".git" / "objects" / oid[:2] / oid[2:]
+                backup = self.root / oid
+                loose.rename(backup)
+                try:
+                    self.assertIn("+value = 2", self.cli("inspect", "--path", "code.py")["diff"])
+                    error = self.cli(*args, ok=False)
+                    self.assertNotIn("patches", error)
+                finally:
+                    backup.rename(loose)
+
+    def test_batch_verifies_every_commit_even_when_git_reports_success(self):
+        blob = self.git("rev-parse", "HEAD:code.py")
+        for wrong in ("b" * 40, blob):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "Git evidence"):
+                pr_git.verify_objects(self.src, [self.head, wrong, self.ancestor], "commit")
+
     def test_issue_read_requires_explicit_reference_and_checks_remote_number(self):
         from argparse import Namespace
         self.collect()

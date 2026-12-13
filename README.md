@@ -29,6 +29,10 @@ cat "$demo_dir/result/report.json"
 2. 打开本项目的 `codex/`，告诉 Codex 目标仓库路径和需求。已有任务规格时可直接给出文件路径。父会话负责准备运行目录，按 [AGENTS.md](codex/AGENTS.md) 推进开发和验收。
 3. 在 `report.json` 中查看候选版本、测试证据和审查结论。迁移时保留 `codex/` 和同级的 `work_agent/`，或在虚拟环境中运行 `python3 -m pip install .` 安装控制器。
 
+### 续接原生任务
+
+从项目根目录运行 `python3 -m work_agent native status --output "$RUN"`，核对上次的候选、测试证据和下一步。该命令针对 `native` 模式，离线 `run` 样例仍读取 report.json。证据不符时保留现场，避免沿用过期摘要或重复提交。见[阶段与恢复](codex/native.md#阶段与恢复)。
+
 ### 离线样例配置
 
 [示例配置](examples/agent-loop/config.json) 供 `python3 -m work_agent run` 使用。
@@ -60,7 +64,7 @@ git -C "$repo_dir" fetch "$run_dir/work" "$candidate"
 git -C "$repo_dir" diff "$base" FETCH_HEAD
 ```
 
-修改编排器或适配器后，从工具源码根目录运行离线回归：
+修改编排器或适配器后，在仓库根目录执行离线回归。涉及执行成本的改动另做[任务对照评估](testing/README.md#任务对照评估)。
 
 ```sh
 python3 -m unittest discover -s tests -v

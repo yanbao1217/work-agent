@@ -7,7 +7,7 @@ from pathlib import Path
 from tasklog import event
 
 
-def git(repo, *args, direct=False):
+def git(repo, *args, direct=False, input_bytes=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     command = ["git", "-C", str(repo), "-c", "core.hooksPath=" + os.devnull,
@@ -16,12 +16,46 @@ def git(repo, *args, direct=False):
         command += ["-c", "http.proxy="]
         env = {k: v for k, v in env.items() if k.lower() not in ("https_proxy", "http_proxy", "all_proxy")}
     return subprocess.run(command + list(args), env=env, stdout=subprocess.PIPE,
-                          stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          input=input_bytes or b"", stderr=subprocess.PIPE,
                           timeout=120, check=True).stdout
 
 
 def oid(repo, ref):
     return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+
+
+def verify_objects(repo, shas, kind):
+    # cat-file can exit 0 for a missing object. Check every returned identity and type.
+    records = git(repo, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                  input_bytes=("\n".join(shas) + "\n").encode())
+    if records.splitlines() != [f"{sha} {kind}".encode() for sha in shas]:
+        raise ValueError(f"missing or invalid Git evidence ({kind}); refresh the source")
+
+
+def verify_paths(repo, before, after, items):
+    """Git need not open the blobs for a binary, mode-only or rename-only display."""
+    old = {r.get("old_path", r["path"]) for r in items if r["status"] != "A"}
+    new = {r["path"] for r in items if r["status"] != "D"}
+    blobs = set()
+    for revision, paths in ((before, old), (after, new)):
+        if not paths:
+            continue
+        rows = git(repo, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", revision, "--", *sorted(paths))
+        seen = set()
+        for row in rows.split(b"\0"):
+            if not row:
+                continue
+            header, name = row.split(b"\t", 1)
+            mode, kind, sha = header.split()
+            seen.add(name.decode())
+            if kind == b"blob":
+                blobs.add(sha.decode())
+            elif mode != b"160000":  # A gitlink references a commit in a different repository.
+                raise ValueError("expected a file or a submodule in the selected snapshot")
+        if seen != paths:
+            raise ValueError("selected paths disagree with the Git snapshot")
+    if blobs:
+        verify_objects(repo, sorted(blobs), "blob")
 
 
 def verify_refs(repo, meta, local):

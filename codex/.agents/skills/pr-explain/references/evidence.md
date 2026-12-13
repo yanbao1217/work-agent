@@ -4,6 +4,8 @@
 
 ## 补足证据
 
+- 多文件示例为 `python3 tools/pr_explain.py inspect --run "$RUN" --path="$CODE" --path="$TEST"`，返回有序 `patches`。路径须互异且属于该 PR。每个文件独立按 `--offset`（从 0 起）与 `--limit`（1 至 200）分页。检查每项的 total 与 clipped。片段截断时缩小范围，超长单行改用固定版本的 git show 定位。
+
 - `summary.json` 保存元数据、文件、提交标题、Git 目录与三个 SHA。只选问题涉及的字段。文件统计来自 Git，二进制增删行为 null，重命名另含 `old_path`。Git 提交范围为 `base..head`。
 - 需要关联事项时，从 `issues` 选一项运行 `python3 tools/pr_explain.py issue --run "$RUN" --ref 'owner/repo#12'`，检查返回文件的标题和相关段落。先核对类型和内容。若引用指向另一个 PR、无法读取或与行为无关，写明缺口，不能仅凭关闭关键词认定问题已解决。
 - 查看指定版本某个符号的调用者可用 `git -C "$GIT_DIR" grep -n -F -e "$SYMBOL" "$HEAD_SHA" -- "$DIR"`。旧文件使用 `git -C "$GIT_DIR" show "$MERGE_BASE_SHA:$OLD_PATH"`，新文件使用 head 和新路径。变量取自摘要，按字面参数传递，避免读取无关内容。不要执行受审仓库中的脚本。

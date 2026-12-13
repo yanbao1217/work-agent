@@ -35,9 +35,10 @@ codex --add-dir "$HOME/work-agent-runs"
 | `RUN/spec`、`RUN/base/` | 此次需求、验收标准以及固定的输入版本 |
 | `RUN/acceptance/` | test 预先准备的用例与基准 |
 | `RUN/work/` | work 的开发副本和本地候选提交 |
+| `RUN/progress.json`、`RUN/native.log` | 最近一次交接摘要与逐阶段 JSONL 记录，含耗时和执行器退出码 |
 | `RUN/report.json` | 当前阶段、候选 SHA、逐轮 diff、原始测试证据、审查结论和反馈的位置 |
 
-完整的派工顺序与 CLI 参数见 [开发流程](native.md)。验收失败时，父会话把本轮反馈交还原 work 会话；修复后的新候选重新测量，并交还原 test 会话复审。
+原生任务中断后，从本目录执行 `PYTHONPATH=.. python3 -m work_agent native status --output "$RUN"`，只读核对阶段、材料、版本与逐轮证据。结果给出下一步和证据相对路径。日常交接先读 progress.json，需要复现时读完整日志。完整派工顺序见[开发流程](native.md)。
 
 `test` 可参考同一份[验收设计方法与可运行反例](../testing/README.md)。
 
@@ -48,7 +49,7 @@ codex --add-dir "$HOME/work-agent-runs"
 ```sh
 RUN="logs/pr-explain_$(date +%Y%m%d_%H%M%S)"
 python3 tools/pr_explain.py collect https://github.com/pypa/sampleproject/pull/247 --run "$RUN"
-python3 tools/pr_explain.py inspect --run "$RUN" --path src/sample/simple.py
+python3 tools/pr_explain.py inspect --run "$RUN" --path src/sample/simple.py --path tests/test_simple.py
 python3 tools/pr_explain.py status --run "$RUN"
 ```
 
@@ -57,4 +58,4 @@ python3 tools/pr_explain.py status --run "$RUN"
 | [PR 解读](.agents/skills/pr-explain/SKILL.md) | API 定位 PR 和版本，Git 核验并计算差异。查看 `summary.json` 的共同祖先、head、文件和提交 | `status` 只验本地。重复 `collect` 刷新元数据，版本相同则复用。需要同时保留多个版本时另建 RUN |
 | [GitHub 写入](.agents/skills/repo-write/SKILL.md) | `preview.json` 保存目标、前值、内容和命令，`state.json` 保存状态、回执与读回结果 | 保留原目录，用 `python3 tools/repo_write.py status --run "$RUN"` 续查。结果不明时禁止重发。恢复旧值须单独预览确认 |
 
-每个 RUN 的 `<skill>_YYYYMMDD_HHMMSS.log` 每行是一条 JSON 事件。用时间、阶段、摘要或版本定位证据，日志不重复存放全文。预览和 Git 对象可能包含私有内容，保留在受控的本地目录。默认的 `logs/`、`tmp/`、`docs/` 已被 Git 忽略。
+每个 RUN 的 `<skill>_YYYYMMDD_HHMMSS.log` 每行是一条 JSON 事件。最近命令的结果、耗时与证据位置另存为 `<skill>.progress.json`。简报记录最后完成的命令，中断后用 status 核对原始状态。预览和 Git 对象可能包含私有内容，保留在受控的本地目录。默认的 `logs/`、`tmp/`、`docs/` 已被 Git 忽略。

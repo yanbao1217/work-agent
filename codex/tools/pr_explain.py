@@ -9,16 +9,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from pr_git import evidence, git, oid, verify_refs
+from pr_git import evidence, git, verify_objects, verify_paths, verify_refs
 from tasklog import clean, event, locked, redact, write_json
 
 
 SKILL = "pr-explain"
+MAX_PATHS = 4
 NAME = r"(?!\.{1,2}(?:[/#]|$))[A-Za-z0-9_.][A-Za-z0-9_.-]*"
 URL_PATH = re.compile(rf"/({NAME}/{NAME})/(pull|pulls|merge_requests)/([1-9][0-9]*)(?:/(?:files|commits|diff))?/?")
 ISSUE = re.compile(rf"(?:(?:https://(github\.com|gitcode\.com)/({NAME}/{NAME})/issues/)|(?<![\w/])(?:({NAME}/{NAME}))?#)([1-9][0-9]*)\b")
@@ -130,9 +132,10 @@ def load(run):
     summary = json.loads(content)
     if not isinstance(summary, dict):
         raise ValueError("invalid summary; repeat collect")
-    for field in ("head_sha", "base_sha", "merge_base_sha"):
-        if oid(Path(summary["git_dir"]), summary[field]) != summary[field]:
-            raise ValueError("missing Git evidence")
+    shas = [summary[k] for k in ("head_sha", "base_sha", "merge_base_sha")]
+    if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in shas):
+        raise ValueError("invalid Git evidence")
+    verify_objects(summary["git_dir"], shas, "commit")
     return summary
 
 
@@ -213,8 +216,9 @@ def excerpt(items, key, args):
     return result
 
 
-def inspect(args, run):
-    summary = load(run)
+def inspect(args, run, summary=None):
+    if summary is None:
+        summary = load(run)
     if args.command == "status":
         return brief(summary, run, True)
     if args.command == "issue":
@@ -236,11 +240,21 @@ def inspect(args, run):
     if not args.path:
         items = summary[args.section]
         return excerpt(items.splitlines() if args.section == "body" else items, args.section, args)
-    item = next((row for row in summary["files"] if row["path"] == args.path), None)
-    if not item:
+    if len(args.path) > MAX_PATHS or len(set(args.path)) != len(args.path):
+        raise ValueError(f"request up to {MAX_PATHS} distinct paths per inspect")
+    files = {item["path"]: item for item in summary["files"]}
+    if any(path not in files for path in args.path):
         raise ValueError("path not in this PR")
+    selected = [files[path] for path in args.path]
+    verify_paths(summary["git_dir"], summary["merge_base_sha"], summary["head_sha"], selected)
+    if len(selected) == 1:
+        return patch_for(summary, selected[0], args)
+    return {"patches": [dict(patch_for(summary, item, args), path=item["path"]) for item in selected]}
+
+
+def patch_for(summary, item, args):
     if item["additions"] is None:
-        return {"binary": True, "path": args.path}
+        return {"binary": True, "path": item["path"]}
     paths = [item["path"]]
     if "old_path" in item:
         paths.append(item["old_path"])
@@ -262,7 +276,7 @@ def main():
             cmd.add_argument("--metadata", type=Path)
         elif name == "inspect":
             view = cmd.add_mutually_exclusive_group()
-            view.add_argument("--path")
+            view.add_argument("--path", action="append", help=f"repeat for up to {MAX_PATHS} changed files")
             view.add_argument("--section", choices=("files", "body", "commits", "issues"), default="files")
             cmd.add_argument("--offset", type=int, default=0)
             cmd.add_argument("--limit", type=int, default=30)
@@ -270,6 +284,7 @@ def main():
             cmd.add_argument("--ref", required=True)
     args = parser.parse_args()
     run = args.run.resolve()
+    started = time.monotonic()
     try:
         with locked(run):
             info = {}
@@ -281,18 +296,24 @@ def main():
             event(run, SKILL, args.command, "started", **info)
             if args.command == "inspect" and (args.offset < 0 or not 1 <= args.limit <= 200):
                 raise ValueError("need offset >= 0 and limit 1..200")
-            result = collect(args, run) if args.command == "collect" else inspect(args, run)
-            event(run, SKILL, args.command, "ok", reused=result.get("reused"),
-                  evidence=result.get("issue", "summary.json"), clipped=result.get("clipped", False))
-        print(json.dumps(clean(result), ensure_ascii=False))
+            if args.command == "collect":
+                result = snapshot = collect(args, run)
+            else:
+                snapshot = load(run)
+                result = inspect(args, run, snapshot)
+            event(run, SKILL, args.command, "ok", started=started, reused=result.get("reused"),
+                  head=snapshot["head_sha"], merge_base=snapshot["merge_base_sha"],
+                  evidence=result.get("issue", "summary.json"),
+                  clipped=any(row.get("clipped") for row in result.get("patches", [result])))
+        print(json.dumps(clean(result), ensure_ascii=False, separators=(",", ":")))
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         error = redact(str(exc)) if not isinstance(exc, subprocess.SubprocessError) else (
             "command timed out" if isinstance(exc, subprocess.TimeoutExpired)
             else "Git failed; check refs, repository access and credentials")
         try:
-            event(run, SKILL, args.command, "error", error=error)
-        except OSError:
+            event(run, SKILL, args.command, "error", started=started, error=error)
+        except (OSError, ValueError):
             pass
         print(json.dumps({"status": "error", "error": error}, ensure_ascii=False), file=sys.stderr)
         return 2
