@@ -5,12 +5,18 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
+import tarfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from work_agent import storage
+from work_agent.evidence import GateError
+from work_agent.storage import temporary, temporary_root
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "lower_bound"
@@ -19,7 +25,7 @@ GOOD = "from bisect import bisect_left as lower_bound\n"
 
 class DeliveryGate(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(suffix=datetime.now().strftime("_%Y%m%d_%H%M%S"))
+        temp = temporary("gate-fixture-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.repo = self.root / "source repo"
@@ -88,6 +94,175 @@ class DeliveryGate(unittest.TestCase):
 
     def review(self, data):
         (self.out / "review.json").write_text(json.dumps(data))
+
+    def audit(self, path, *options, **kwargs):
+        return self.cli("verify", "--offline", "--out", path, *options, **kwargs)
+
+    def test_workspace_and_default_persistence(self):
+        home = self.root / "test home"
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home), TMPDIR=str(home), TEMP=str(home), TMP=str(home))
+        layout = self.cli("workspace", "--repo", self.repo, env=env)
+        root = Path(layout["root"])
+        self.assertEqual(root.parent, temporary_root())
+        self.assertRegex(root.name, r"_\d{8}_\d{6}$")
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        self.addCleanup(shutil.rmtree, root)
+        self.assertEqual(layout["base"], self.sha)
+        for key in ("work", "task", "scratch"):
+            self.assertEqual(Path(layout[key]), root / key)
+            self.assertTrue((root / key).is_dir())
+        self.assertTrue((root / "task/acceptance").is_dir())
+        self.assertEqual(self.git("-C", layout["work"], "remote"), "")
+        (root / "work/search.py").write_text("# experimental")
+        self.assertEqual(self.source.read_text(), GOOD)
+
+        self.suite.write_text(dedent("""
+            import os, sys, tempfile, unittest
+            from pathlib import Path
+            class Check(unittest.TestCase):
+                def test_private(self):
+                    scratch = Path(tempfile.gettempdir()).resolve()
+                    for key in ("TMPDIR", "TMP", "TEMP"):
+                        self.assertEqual(Path(os.environ[key]).resolve(), scratch)
+                    for path in (scratch, Path.cwd(), Path(sys.pycache_prefix),
+                                 Path(os.environ["WA_SPEC"]), Path(os.environ["WA_ACCEPTANCE"])):
+                        self.assertIn(scratch.parent, path.parents)
+                        self.assertIn(Path("/tmp/work-agent").resolve(), path.parents)
+                    (scratch / "intermediate").touch()
+                    print(scratch)
+        """))
+        paths = []
+        for _ in range(2):
+            result = self.cli("check", "--repo", self.repo, "--task", self.task, env=env)
+            out = Path(result["out"])
+            self.assertEqual(out.parent, home / ".work-agent/runs")
+            for parent in (out, out.parent, out.parent.parent):
+                self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(Path((out / "runner.stdout").read_text().strip()).exists())
+            self.assertFalse((out / "candidate").exists())
+            paths.append(out)
+        self.assertNotEqual(*paths)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.source.write_text("# dirty")
+        self.cli("workspace", "--repo", self.repo, ok=False)
+
+    def test_roots_never_follow_links_or_change_other_users_directories(self):
+        target = self.root / "another directory"
+        target.mkdir()
+        target.chmod(0o755)
+        link = self.root / ".work-agent"
+        link.symlink_to(target)
+        with patch.object(storage, "_TEMP_ROOT", link), self.assertRaises(OSError):
+            temporary_root()
+        with patch.object(storage, "_TEMP_ROOT", target), patch("os.getuid", return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(GateError, "another user"):
+                temporary_root()
+        env = dict(os.environ, HOME=str(self.root))
+        self.cli("check", "--repo", self.repo, "--task", self.task, env=env, ok=False)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(list(target.iterdir()))
+
+    def test_audit_after_migration_without_git_source_or_task(self):
+        fixture = self.suite.parent / "fixture"
+        fixture.write_text("portable")
+        (self.suite.parent / "link").symlink_to("./fixture")
+        self.review(self.measure())
+        self.audit(self.out, ok=False)
+        archive = self.root / "portable.tar.gz"
+        self.cli("archive", "--out", self.out, "--file", archive, ok=False)
+        self.assertFalse(archive.exists())
+        pin = self.verify()["decision_sha256"]
+        self.assertEqual(pin, hashlib.sha256((self.out / "decision.json").read_bytes()).hexdigest())
+        shutil.rmtree(self.repo)
+        shutil.rmtree(self.task)
+        self.verify(ok=False)
+        moved = self.out.rename(self.root / "迁移 copy")
+        self.cli("verify", "--out", moved, ok=False)
+        for path in moved.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                path.chmod(path.stat().st_mode & ~0o222)
+        env = dict(os.environ, PATH="", HOME=str(self.root / "no-home"))
+        args = ("--decision-sha256", pin)
+        verified = self.audit(moved, *args, env=env)
+        self.assertEqual(verified, dict(status="verified", verdict="passed", candidate=self.sha, decision_sha256=pin))
+        result = self.cli("archive", "--out", moved, "--file", archive, *args, env=env)
+        self.assertEqual(result["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+        with tarfile.open(archive, "r:gz") as tar:
+            self.assertFalse(any(".git" in Path(name).parts for name in tar.getnames()))
+            self.assertTrue(tar.getmember("acceptance/link").issym())
+        self.cli("archive", "--out", moved, "--file", archive, ok=False)
+        shutil.rmtree(moved)
+        self.assertEqual(self.audit(archive, *args, env=env), verified)
+        self.audit(archive, "--decision-sha256", "0" * 64, ok=False)
+        archive.write_bytes(archive.read_bytes()[:-2])
+        self.audit(archive, ok=False)
+
+    def test_execution_writes_cannot_become_part_of_the_record(self):
+        self.suite.write_text(dedent("""
+            import unittest
+            from pathlib import Path
+            class Check(unittest.TestCase):
+                def test_side_effect(self):
+                    Path(__file__).with_name("scratch").write_text("temporary")
+        """))
+        self.check(ok=False)
+        self.assertFalse((self.out / "acceptance/scratch").exists())
+        self.assertEqual(json.loads((self.out / "report.json").read_bytes())["status"], "error")
+        self.audit(self.out, ok=False)
+        self.verify(ok=False)
+
+    def test_offline_checks_all_snapshots_and_rejects_unsafe_archives(self):
+        self.review(self.measure())
+        self.verify()
+        for name in ("executor/acceptance.py", "executor/gate.py", "acceptance/test_acceptance.py", "contract.json",
+                     "candidate.diff", "runner.tests", "runner.stdout", "runner.stderr", "completion.json",
+                     "report.json", "review.json", "decision.json"):
+            with self.subTest(name=name):
+                path = self.out / name
+                original = path.read_bytes()
+                path.unlink()
+                self.audit(self.out, ok=False)
+                path.write_bytes(original + b"!")
+                self.audit(self.out, ok=False)
+                path.write_bytes(original)
+        extra = self.out / "unexpected"
+        extra.touch()
+        self.audit(self.out, ok=False)
+        extra.unlink()
+        self.assertEqual(self.audit(self.out)["verdict"], "passed")
+        archive = self.root / "unsafe.tar.gz"
+        outside = self.root / "outside"
+        for name, kind in (("../escape", tarfile.REGTYPE), (str(outside), tarfile.REGTYPE),
+                           ("acceptance/escape", tarfile.SYMTYPE), ("acceptance/device", tarfile.CHRTYPE),
+                           ("contract.json", tarfile.REGTYPE), ("acceptance/alias", tarfile.LNKTYPE)):
+            with self.subTest(name=name):
+                with tarfile.open(archive, "w:gz") as tar:
+                    for path in self.out.iterdir():
+                        tar.add(path, arcname=path.name)
+                    item = tarfile.TarInfo(name)
+                    item.type = kind
+                    item.linkname = str(outside)
+                    tar.addfile(item)
+                self.audit(archive, ok=False)
+                self.assertFalse(outside.exists())
+
+    def test_failed_test_and_independent_rejection_remain_failed_in_archives(self):
+        for reason in ("review", "test"):
+            self.out = self.root / reason
+            if reason == "review":
+                self.review(dict(self.measure(), verdict="fail"))
+                self.verify(ok=False)
+            else:
+                self.source.write_text("def lower_bound(a, x): return 0")
+                self.commit("incorrect")
+                self.check(ok=False)
+            self.assertEqual(self.audit(self.out)["verdict"], "failed")
+            archive = self.root / (reason + ".tar.gz")
+            self.cli("archive", "--out", self.out, "--file", archive)
+            self.assertEqual(self.audit(archive)["verdict"], "failed")
+            self.verify(ok=False)
 
     def test_example_failure_then_fix_preserves_evidence(self):
         self.source.write_text("def lower_bound(a, x):\n    return next((i for i, v in enumerate(a) if v >= x), len(a))\n")
@@ -379,13 +554,22 @@ class Checks(unittest.TestCase):
         self.git("checkout", "-q", "--detach", self.sha)
         self.source.write_text(GOOD + "# unpublished\n")
         self.sha = self.commit("detached candidate")
+        self.suite.write_text(self.suite.read_text() + dedent(f"""
+            def setUpModule():
+                import subprocess
+                def git(*args):
+                    return subprocess.check_output(["git", *args], text=True).strip()
+                if git("rev-parse", "HEAD") != "{self.sha}" or git("remote"):
+                    raise AssertionError("expected the exact candidate with no remote")
+                git("merge-base", "--is-ancestor", "{self.base}", "{self.sha}")
+                if "{unrelated}" in git("rev-list", "--all").splitlines():
+                    raise AssertionError("unrelated commit copied")
+                print("detached history verified")
+        """))
         self.review(self.measure())
         self.assertEqual(self.verify()["status"], "passed")
-        snapshot = self.out / "candidate"
-        self.assertEqual(self.git("-C", str(snapshot), "rev-parse", "HEAD"), self.sha)
-        self.git("-C", str(snapshot), "merge-base", "--is-ancestor", self.base, self.sha)
-        self.assertEqual(self.git("-C", str(snapshot), "remote"), "")
-        self.assertNotIn(unrelated, self.git("-C", str(snapshot), "rev-list", "--all").splitlines())
+        self.assertIn("detached history verified", (self.out / "runner.stdout").read_text())
+        self.assertFalse((self.out / "candidate").exists())
 
     def test_silent_fixtures_and_incomplete_cases_have_diagnostics(self):
         tests = {
@@ -428,3 +612,8 @@ class Checks(unittest.TestCase):
         self.assertIs(report["timed_out"], True)
         self.assertIn("observed before timeout", (self.out / "runner.stdout").read_text())
         self.verify(ok=False)
+        self.assertEqual(self.audit(self.out)["verdict"], "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

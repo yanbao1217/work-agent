@@ -120,6 +120,15 @@ def checkout(source, destination, revision):
     git(destination, "remote", "remove", "origin")
 
 
+def clean_head(repo, *, tracked_only=False):
+    require(not git(repo, "status", "--porcelain", "--ignore-submodules=none",
+                    "--untracked-files=no" if tracked_only else "--untracked-files=all"),
+            "candidate checkout changed tracked files" if tracked_only else "source repository is dirty")
+    root, sha = git(repo, "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}").rsplit("\n", 1)
+    require(repo.resolve(strict=True) == repo == Path(root).resolve(), "expected a Git worktree at " + str(repo))
+    return sha
+
+
 def export_patch(repo, before, after, path):
     with path.open("xb") as diff:
         git(repo, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
@@ -144,7 +153,9 @@ def digest_tree(root):
         path = root / name
         mode = path.lstat().st_mode
         encoded = os.fsencode(name)
-        digest.update(len(encoded).to_bytes(8, "big") + encoded + mode.to_bytes(4, "big"))
+        # Copies may be read-only or have a different umask. Preserve type and executable semantics.
+        kind = stat.S_IFMT(mode) | (int(bool(mode & 0o111)) if stat.S_ISREG(mode) else 0)
+        digest.update(len(encoded).to_bytes(8, "big") + encoded + kind.to_bytes(4, "big"))
         if stat.S_ISREG(mode):
             digest.update(bytes.fromhex(digest_file(path)))
         elif stat.S_ISLNK(mode):

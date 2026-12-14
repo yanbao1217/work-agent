@@ -16,10 +16,8 @@ __pycache__/
 .venv/
 venv/
 
-# 项目工作目录：保留目录占位（.gitkeep），忽略其中内容
-/logs/*
-!/logs/.gitkeep
-/tmp/*
-!/tmp/.gitkeep
+# 保留旧工作副本的忽略规则，避免误提交本地材料
+/logs/
+/tmp/
 /docs/*
 !/docs/.gitkeep

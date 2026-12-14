@@ -12,7 +12,7 @@ import sys
 import time
 from urllib.parse import quote
 
-from tasklog import clean, event, locked, redact, write_json
+from tasklog import clean, event, locked, redact, run_path, write_json
 
 
 FIELDS = {
@@ -375,13 +375,14 @@ def main():
     subs = parser.add_subparsers(dest="stage", required=True)
     for name in ("prepare", "apply", "status"):
         sub = subs.add_parser(name)
-        sub.add_argument("--run", type=Path, required=True)
+        sub.add_argument("--run", type=Path, required=name != "prepare",
+                         help="preview and receipt directory (new prepare defaults to ~/.work-agent/writes/)")
         if name == "prepare":
             sub.add_argument("--request", type=Path, required=True)
         elif name == "apply":
             sub.add_argument("--confirm", required=True)
     args = parser.parse_args()
-    run = args.run.resolve()
+    run = run_path(parser, args.run, "repo-write")
     started = time.monotonic()
     try:
         with locked(run):
@@ -397,6 +398,8 @@ def main():
             fields = output["verified"]["fields"]
             if "body" in fields:
                 output["verified"]["body_bytes"] = len(fields.pop("body").encode())
+        if args.run is None:
+            output["run"] = str(run)
         print(json.dumps(clean(output), ensure_ascii=False))
         return 0 if args.stage == "status" or output["status"] in {"verified", "prepared"} else 1
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -405,7 +408,7 @@ def main():
             event(run, "repo-write", args.stage, "error", started=started, error=message)
         except (OSError, ValueError):
             pass
-        print(json.dumps({"status": "error", "error": message}, ensure_ascii=False))
+        print(json.dumps({"status": "error", "error": message, "run": redact(str(run))}, ensure_ascii=False))
         return 2
 
 

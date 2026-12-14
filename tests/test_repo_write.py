@@ -1,15 +1,18 @@
 """Exercise the CLI with a local gh double. No remote requests are made."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from work_agent.storage import temporary
 
 CODEX = Path(__file__).resolve().parents[1] / "codex"
 MOCK = r'''#!/usr/bin/env python3
@@ -99,7 +102,7 @@ print(url)
 
 class RepoWrite(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="write fixture ", suffix=datetime.now().strftime("_%Y%m%d_%H%M%S"))
+        tmp = temporary("write fixture ")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.db = self.root / "db.json"
@@ -128,6 +131,23 @@ class RepoWrite(unittest.TestCase):
     def prepare(self, operation, **kwargs):
         self.request.write_text(json.dumps(dict(repository="acme/widget", operation=operation, **kwargs)))
         return self.cli("prepare", "--request", str(self.request))
+
+    def test_new_preview_persists_evidence_without_the_draft(self):
+        self.env["HOME"] = str(self.root)
+        self.request.write_text(json.dumps(dict(repository="acme/widget", operation="edit-pr-meta",
+                                                number=12, title="after")))
+        proc = subprocess.run([sys.executable, "-B", "tools/repo_write.py", "prepare", "--request", self.request],
+                              env=self.env, cwd=CODEX, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        preview = json.loads(proc.stdout)
+        self.run_dir = Path(preview["run"])
+        self.assertEqual(self.run_dir.parent, self.root / ".work-agent/writes")
+        self.request.unlink()
+        self.assertEqual(self.get()["writes"], 0)
+        self.assertEqual(self.cli("status")["digest"], preview["digest"])
+        self.cli("apply", "--confirm", preview["digest"])
+        self.assertEqual(self.cli("status")["status"], "verified")
+        self.assertEqual(self.get()["writes"], 1)
 
     def test_edit_preview_race_and_confirmation(self):
         title = '--flag "$()" \n 中文'

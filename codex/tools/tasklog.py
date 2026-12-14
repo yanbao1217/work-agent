@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -28,6 +29,19 @@ def redact(text, secrets=None):
     for value in _secrets() if secrets is None else secrets:
         text = text.replace(value, "[REDACTED]")
     return _CREDENTIALS.sub("[REDACTED]", text)
+
+
+def run_path(parser, supplied, skill):
+    if supplied is not None:
+        return supplied.resolve()
+    # Direct CLI invocations start in codex/tools. Reuse the gate's storage policy.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from work_agent.evidence import GateError
+    from work_agent.storage import allocate
+    try:
+        return allocate(skill + "-", retained="writes" if skill == "repo-write" else None)
+    except (GateError, OSError) as exc:
+        parser.error(redact(str(exc)))
 
 
 def clean(value, secrets=None):

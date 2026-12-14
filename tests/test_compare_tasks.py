@@ -1,15 +1,18 @@
 """Keep the historical benchmark honest when both sides have the same capabilities."""
 
 import contextlib
-from datetime import datetime
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from work_agent.storage import temporary
 
 from testing import compare_tasks as compare
 
@@ -20,7 +23,7 @@ class TaskComparison(unittest.TestCase):
                                  capture_output=True)
         if history.returncode:
             self.skipTest("benchmark needs the fixed Git change in local history")
-        with tempfile.TemporaryDirectory(suffix=datetime.now().strftime("_%Y%m%d_%H%M%S")) as temp:
+        with temporary("compare-") as temp:
             # Evaluate the same clean revision even while the benchmark script itself is being edited.
             clone = Path(temp) / "candidate"
             compare.git(temp, "clone", "--quiet", "--no-local", "--", compare.ROOT, clone)
@@ -63,3 +66,7 @@ class TaskComparison(unittest.TestCase):
         with patch.object(compare, "git", side_effect=inventory):
             with self.assertRaisesRegex(RuntimeError, "unavailable Git evidence"):
                 compare.pr_task(Path("."), Path("run"), Path("baseline"), broken_batch, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

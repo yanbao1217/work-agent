@@ -4,15 +4,19 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from work_agent.storage import temporary, temporary_root
 
 CODEX = Path(__file__).resolve().parents[1] / "codex"
 sys.path.insert(0, str(CODEX / "tools"))
@@ -92,7 +96,7 @@ class MetadataTests(unittest.TestCase):
 
 class GitCases(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="PR fixture ", suffix=datetime.now().strftime("_%Y%m%d_%H%M%S"))
+        tmp = temporary("PR fixture ")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.src = self.root / "Git source"
@@ -139,6 +143,17 @@ class GitCases(unittest.TestCase):
 
     def logs(self):
         return [json.loads(row) for f in self.run_dir.glob("*.log") for row in f.read_text().splitlines()]
+
+    def test_new_collect_allocates_temporary_cache(self):
+        proc = subprocess.run([sys.executable, "-B", "tools/pr_explain.py", "collect", URL,
+                               "--source", self.src, "--metadata", self.meta],
+                              cwd=CODEX, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.run_dir = Path(json.loads(proc.stdout)["run"])
+        self.assertEqual(self.run_dir.parent, temporary_root())
+        self.assertRegex(self.run_dir.name, r"^pr-explain-\w+_\d{8}_\d{6}$")
+        self.addCleanup(shutil.rmtree, self.run_dir)
+        self.assertEqual(self.cli("status")["head_sha"], self.head)
 
     def test_merge_base_rename_binary_and_bounded_inspect(self):
         brief = self.collect()

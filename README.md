@@ -14,6 +14,9 @@ flowchart LR
     V -->|"通过"| D["允许交付该提交"]
     G -->|"测试失败"| F["保留证据，反馈原因"]
     V -->|"否决或漂移"| F
+    V -->|"封存判定"| A["持久证据目录"]
+    G -->|"测试失败并封存"| A
+    A --> H["只读复核与归档"]
 ```
 
 ## 三个边界
@@ -26,19 +29,30 @@ flowchart LR
 
 在 Codex 中可直接说“帮我修复这个仓库的重复计费问题。相同请求重复提交只能扣款一次，原有接口必须兼容”。已有契约或验收用例时给出路径。工作区配置见 [Codex 入口](codex/README.md)，命令行只需 Python 3.9+ 和 Git。
 
-在本项目根目录，`REPO` 是候选仓库，`TASK` 含契约与独立验收，`OUT` 是新的证据目录。三者互不包含。
+在本项目根目录运行。下列变量使用前一步输出的 JSON 字段。已有独立的候选仓库和任务目录时可以跳过第一步。
 
 ```sh
-python3 -B -m work_agent check --repo "$REPO" --task "$TASK" --out "$OUT"
-# test 阅读原件，独立写出 "$OUT/review.json"
+python3 -B -m work_agent workspace --repo "$SOURCE"
+# 把 work 作为 REPO，task 作为 TASK。在副本内固定提交，独立写好契约与验收。
+python3 -B -m work_agent check --repo "$REPO" --task "$TASK"
+# 把 out 作为 OUT。状态为 review 时，test 核对证据并写 "$OUT/review.json"。
 python3 -B -m work_agent verify --out "$OUT"
 ```
 
-[门禁格式、复核与信任边界](codex/README.md#验收门禁) · [独立验收设计与反例](testing/README.md)
+| 目录 | 用途 | 何时可清理 |
+| --- | --- | --- |
+| `/tmp/work-agent/` | 每次任务的代码副本、契约草稿、验收用例与临时数据。门禁自动回收自己的执行副本 | 现场复核完成，已保存代码、交付物和封存证据后，清理本次任务目录 |
+| `~/.work-agent/runs/<id>/` | 每次测量独立保存版本、补丁、契约、测试、执行器、原始输出和判定 | 保留原件，或验证迁移副本后按需归档 |
+
+清理后可用 `python3 -B -m work_agent verify --offline --out "$OUT"` 复核历史目录或归档。只有现场 `verify` 返回 `passed` 才允许交付。历史复核不依赖原仓库和临时文件，也不会批准当前代码。
+
+[门禁格式](codex/README.md#验收门禁) · [迁移、归档与信任边界](codex/README.md#迁移与归档) · [独立验收设计与反例](testing/README.md)
 
 离线体验可运行 `python3 -B -m unittest discover -s tests -p test_gate.py -v`。其中的最左插入点任务使用同一份契约和测试，先拦截需要 1,024 次读取的线性扫描，再核实达到 10 次读取的实现。测试夹具里的模拟审查只供回归使用。全量回归用 `python3 -B -m unittest discover -s tests -v`。
 
 ## 从旧版迁移
+
+仍支持 `check --out "$OUT"` 指定新目录。旧门禁（如 `368f3a7`）依赖原路径和候选副本，请保留旧现场并用匹配版本复核。需要可迁移证据时用新版重新测量和审查。
 
 新版本移除了 `run` 命令配置和 `native init/freeze/measure/decide/status` 阶段协议。没有后台调度或旧报告自动转换。新任务把原规格中的验收标准和硬约束逐项写入契约，复用经检查的独立用例，重新测量和审查。
 
@@ -71,4 +85,4 @@ $repo-write 把 {PR 链接} 的标题改成 xxx / 关闭这个 PR / 给它打上
 
 - `pr-explain` 只读远端。GitHub 公开仓库可匿名读取，也支持已登录的 `gh`、`GH_TOKEN` 或 `GITHUB_TOKEN`。GitCode 需在本地配置 `GITCODE_TOKEN`。Git 拉取还需相应仓库的访问权限。
 - `repo-write` 需要已登录的 `gh` 和特定操作所需的 GitHub 权限。摘要用于绑定预览，用户在会话中的明确回复提供授权。
-- 同意保存时，PR 解读文档默认放在 `codex/docs/pr-explain/<平台>/<所有者>/<仓库>/<编号>/<head SHA>.md`。两项技能的状态和结构化日志默认放在 `codex/logs/<任务>_<时间戳>/`。详见[复核与续接](codex/README.md#复核与续接技能任务)和[回归验证](testing/README.md#技能回归与成本对照)。
+- 同意保存时，PR 解读文档默认放在 `codex/docs/pr-explain/<平台>/<所有者>/<仓库>/<编号>/<head SHA>.md`。PR 缓存默认放在 `/tmp/work-agent/`，写操作的预览与回执保存在 `~/.work-agent/writes/`。详见[复核与续接](codex/README.md#复核与续接技能任务)和[回归验证](testing/README.md#技能回归与成本对照)。

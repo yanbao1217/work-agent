@@ -2,21 +2,22 @@
 
 import subprocess
 import sys
-import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 from textwrap import dedent
 
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from work_agent.storage import temporary
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "lower_bound" / "acceptance" / "test_acceptance.py"
 
 
 class GeneralizationTest(unittest.TestCase):
     def run_candidate(self, source):
-        with tempfile.TemporaryDirectory(
-            prefix="generalization-", suffix=datetime.now().strftime("_%Y%m%d_%H%M%S")
-        ) as temp:
+        with temporary("generalization-") as temp:
             candidate = Path(temp)
             (candidate / "search.py").write_text(dedent(source).strip() + "\n")
             return subprocess.run(
@@ -156,3 +157,7 @@ class GeneralizationTest(unittest.TestCase):
         """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("actual 10; bisect_left baseline 10", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

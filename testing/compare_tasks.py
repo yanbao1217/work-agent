@@ -1,18 +1,21 @@
 """Compare PR evidence for a fixed local Git change on two trusted versions."""
 
 import argparse
-from datetime import datetime
 import json
 import os
 from pathlib import Path
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from work_agent.storage import temporary
+
 CHANGE = "525708f4e13fad524f40c7fa2aefb43e0301036e"
 FILES = ("codex/tools/pr_git.py", "codex/tools/tasklog.py", "testing/skill_cost.py", "codex/native.md")
 URL = "https://github.com/yanbao1217/work-agent/pull/1"  # Local REST fixture only.
@@ -125,7 +128,7 @@ def main():
     results = {"baseline": base, "candidate": git(ROOT, "rev-parse", "HEAD"),
                "candidate_dirty": bool(git(ROOT, "status", "--porcelain", "--untracked-files=normal")),
                "unit": "o200k_base" if args.tokens else "characters", "python": sys.version.split()[0]}
-    with tempfile.TemporaryDirectory(prefix="outcomes-", suffix=datetime.now().strftime("_%Y%m%d_%H%M%S")) as tmp:
+    with temporary("outcomes-") as tmp:
         root = Path(tmp)
         old = fixtures(root, base)
         inventories = {app: inventory_method(app) for app in (old, ROOT)}

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pr_git import evidence, git, verify_objects, verify_paths, verify_refs
-from tasklog import clean, event, locked, redact, write_json
+from tasklog import clean, event, locked, redact, run_path, write_json
 
 
 SKILL = "pr-explain"
@@ -293,7 +293,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("collect", "status", "inspect", "issue"):
         cmd = commands.add_parser(name)
-        cmd.add_argument("--run", type=Path, required=True)
+        cmd.add_argument("--run", type=Path, required=name != "collect",
+                         help="PR cache directory (new collect defaults to /tmp/work-agent/)")
         if name == "collect":
             cmd.add_argument("url")
             cmd.add_argument("--source", type=Path)
@@ -309,7 +310,7 @@ def main():
         elif name == "issue":
             cmd.add_argument("--ref", required=True)
     args = parser.parse_args()
-    run = args.run.resolve()
+    run = run_path(parser, args.run, SKILL)
     started = time.monotonic()
     try:
         with locked(run):
@@ -335,6 +336,8 @@ def main():
                   clipped=any(row.get("clipped") for row in result.get("patches", [result])))
         # Inspect redacts text before slicing; another regex pass on a fragment can change its contents.
         output = result if args.command == "inspect" else clean(result)
+        if args.run is None:
+            output["run"] = redact(str(run))
         print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -345,7 +348,7 @@ def main():
             event(run, SKILL, args.command, "error", started=started, error=error)
         except (OSError, ValueError):
             pass
-        print(json.dumps({"status": "error", "error": error}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "error", "error": error, "run": redact(str(run))}, ensure_ascii=False), file=sys.stderr)
         return 2
 
 
