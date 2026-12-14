@@ -74,10 +74,11 @@ class DeliveryGate(unittest.TestCase):
         report = json.loads(raw)
         self.assertEqual(report["exit_code"], 0)
         self.assertIs(report["timed_out"], False)
-        self.assertEqual(report["tests_passed"], 2)
+        self.assertEqual(report["tests_passed"], 3)
         stdout = (self.out / "runner.stdout").read_text()
         self.assertIn("oracle cases=392, translation checks=392, duplication checks=392", stdout)
         self.assertIn("actual 10;", stdout)
+        self.assertIn("scope: only search.py changed", stdout)
         self.assertEqual(self.git("diff", "--name-only", self.base, self.sha), "search.py")
         self.assertEqual(self.git("status", "--porcelain"), "")
         return dict(candidate=self.sha, report_sha256=result["report_sha256"], verdict="pass",
@@ -140,7 +141,7 @@ class DeliveryGate(unittest.TestCase):
     def test_reverify_detects_drift_even_after_acceptance(self):
         self.review(self.measure())
         self.assertEqual(self.verify()["status"], "passed")
-        files = ["candidate.diff", "runner.stdout", "runner.stderr", "completion.json",
+        files = ["candidate.diff", "runner.stdout", "runner.stderr", "runner.tests", "completion.json",
                  "report.json", "contract.json", "acceptance/test_acceptance.py", "review.json", "decision.json"]
         for path in [self.contract, self.suite, self.source] + [self.out / name for name in files]:
             with self.subTest(path=path):
@@ -233,7 +234,9 @@ class Checks(unittest.TestCase):
             class Checks(unittest.TestCase):
                 def test_it(self):
                     Path("generated.txt").touch()
-                    print("observed: " + os.getenv("EXAMPLE_TOKEN", "not provided"))
+                    secret = os.getenv("EXAMPLE_TOKEN", "not provided")
+                    print("observed: " + secret)
+                    sys.stderr.write("x" * 65530 + secret + " tail")
                     print("warning", file=sys.stderr)
         """))
         secret = "synth-" + os.urandom(16).hex()
@@ -242,6 +245,186 @@ class Checks(unittest.TestCase):
         self.assertFalse((self.repo / "generated.txt").exists())
         self.assertIn("observed:", (self.out / "runner.stdout").read_text())
         self.assertIn("warning", (self.out / "runner.stderr").read_text())
+        self.assertIn("xxx[REDACTED] tail", (self.out / "runner.stderr").read_text())
         for path in self.out.iterdir():
             if path.is_file():
                 self.assertNotIn(secret.encode(), path.read_bytes(), path.name)
+
+    def test_unexecuted_checks_and_module_errors_block_delivery(self):
+        cases = {
+            "async": ("async def test_bad(self): self.fail()", "coroutine"),
+            "returned": ("def test_bad(self): return False", "bool"),
+            "generator": ("def test_bad(self): yield False", "generator"),
+            "setup": ("def test_ok(self): pass\ndef setUpModule(): raise ValueError('setup failed')", "setup failed"),
+            "teardown": ("def test_ok(self): pass\ndef tearDownModule(): raise ValueError('cleanup failed')", "cleanup failed"),
+        }
+        for name, (body, cause) in cases.items():
+            with self.subTest(name=name):
+                self.out = self.root / name
+                self.suite.write_text("import unittest\nclass Checks(unittest.TestCase):\n    " + body + "\n")
+                self.check(ok=False)
+                self.assertIn(cause, (self.out / "runner.stderr").read_text())
+                self.verify(ok=False)
+
+    def test_python_uses_sources_even_when_cached_bytecode_appears_current(self):
+        import py_compile
+        # Same size + timestamp makes an old cache look valid even with python -B.
+        for where in ("entry", "helper", "candidate"):
+            with self.subTest(where=where):
+                self.out = self.root / where
+                module = self.suite if where == "entry" else (
+                    self.suite.parent / "helper.py" if where == "helper" else self.source)
+                if where == "entry":
+                    src = "import unittest\nclass T(unittest.TestCase):\n def test_value(self): self.assertEqual(1, 1)\n"
+                else:
+                    src = "VALUE = 1\n"
+                    self.suite.write_text(f"import unittest, {module.stem}\nclass T(unittest.TestCase):\n"
+                                          f" def test_value(self): self.assertEqual(1, {module.stem}.VALUE)\n")
+                module.write_text(src)
+                stamp = module.stat().st_mtime_ns
+                cache = module.parent / "__pycache__" / f"{module.stem}.{sys.implementation.cache_tag}.pyc"
+                py_compile.compile(str(module), cfile=str(cache), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+                module.write_text(src.replace("1)", "2)") if where == "entry" else "VALUE = 2\n")
+                os.utime(module, ns=(stamp, stamp))
+                if where == "candidate":
+                    self.git("add", "-f", cache)
+                    self.commit("candidate with cache")
+                self.check(ok=False)
+                self.assertIn("1 != 2", (self.out / "runner.stderr").read_text())
+                if where != "candidate":
+                    cache.unlink()  # The child below must detect a cache in the Git snapshot alone.
+
+        # A black-box Python command must use the same source as the in-process import.
+        self.suite.write_text(dedent("""
+            import subprocess, sys, unittest
+            class CLI(unittest.TestCase):
+                def test_value(self):
+                    value = subprocess.check_output(
+                        [sys.executable, "-B", "-c", "import search; print(search.VALUE)"])
+                    self.assertEqual(1, int(value))
+        """))
+        self.out = self.root / "child"
+        self.check(ok=False)
+        self.assertIn("1 != 2", (self.out / "runner.stderr").read_text())
+
+    def test_module_fixture_and_real_async_assertions_run(self):
+        self.suite.write_text(dedent("""
+            import unittest
+            def setUpModule():
+                global prepared
+                prepared = True
+            class Checks(unittest.IsolatedAsyncioTestCase):
+                async def test_async(self):
+                    self.assertTrue(prepared)
+                    print("awaited")
+        """))
+        self.assertEqual(self.check()["status"], "review")
+        self.assertIn("awaited", (self.out / "runner.stdout").read_text())
+        self.out = self.root / "bad-async"
+        self.suite.write_text(self.suite.read_text().replace("assertTrue", "assertFalse"))
+        self.check(ok=False)
+        self.assertIn("True is not false", (self.out / "runner.stderr").read_text())
+
+    def test_equal_counts_do_not_hide_a_repeated_test_and_an_omission(self):
+        self.suite.write_text(dedent("""
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_ok(self): pass
+                def test_bad(self): self.fail()
+            class BrokenSuite(unittest.TestSuite):
+                def run(self, result, debug=False):
+                    for _ in self:
+                        Cases("test_ok")(result)
+                    return result
+            def load_tests(loader, tests, pattern):
+                return BrokenSuite([Cases("test_ok"), Cases("test_bad")])
+        """))
+        self.check(ok=False)
+        self.assertIn("test IDs", (self.out / "runner.stderr").read_text())
+        self.assertIs(json.loads((self.out / "completion.json").read_bytes())["plan_matched"], False)
+        self.verify(ok=False)
+
+    def test_batch_diagnostics_and_case_journal(self):
+        source = dedent("""
+            import os, unittest
+            class Batch(unittest.TestCase): pass
+            def make(n):
+                def case(self): self.assertNotEqual(n, BAD, f"witness-{n}")
+                return case
+            for n in range(128):
+                setattr(Batch, f"test_case_{n:03d}", make(n))
+            setattr(Batch, "test_" + os.environ["FIXTURE_TOKEN"], make(128))
+        """)
+        secret = "example_" + os.urandom(16).hex()
+        for bad in (-1, 47):
+            with self.subTest(bad=bad):
+                self.suite.write_text(source.replace("BAD", str(bad)))
+                self.out = self.root / f"batch{bad}"
+                self.check(ok=bad < 0, env=dict(os.environ, FIXTURE_TOKEN=secret))
+                journal = (self.out / "runner.tests").read_text().splitlines()
+                self.assertEqual(len(journal), 129)
+                self.assertTrue(any(row.endswith("test_case_127") for row in journal))
+                self.assertIn("work_agent_acceptance.Batch.test_[REDACTED]", journal)
+                diagnostics = (self.out / "runner.stderr").read_text()
+                self.assertNotIn("test_case_127", diagnostics)
+                if bad >= 0:
+                    self.assertIn("witness-47", diagnostics)
+                else:
+                    self.assertIn("Ran 129 tests", diagnostics)
+
+    def test_detached_candidate_keeps_base_history_without_other_branches(self):
+        self.source.write_text("# only on another branch\n")
+        unrelated = self.commit("unrelated change")
+        self.git("checkout", "-q", "--detach", self.sha)
+        self.source.write_text(GOOD + "# unpublished\n")
+        self.sha = self.commit("detached candidate")
+        self.review(self.measure())
+        self.assertEqual(self.verify()["status"], "passed")
+        snapshot = self.out / "candidate"
+        self.assertEqual(self.git("-C", str(snapshot), "rev-parse", "HEAD"), self.sha)
+        self.git("-C", str(snapshot), "merge-base", "--is-ancestor", self.base, self.sha)
+        self.assertEqual(self.git("-C", str(snapshot), "remote"), "")
+        self.assertNotIn(unrelated, self.git("-C", str(snapshot), "rev-list", "--all").splitlines())
+
+    def test_silent_fixtures_and_incomplete_cases_have_diagnostics(self):
+        tests = {
+            "setup": ("async def setUp(self): self.fail()\n    def test_it(self): pass", "setUp"),
+            "class": ("@classmethod\n    def tearDownClass(cls): yield True\n    def test_it(self): pass", "tearDownClass"),
+            "module": ("def test_it(self): pass\nasync def setUpModule(): pass", "setUpModule"),
+            "skip": ("@unittest.skip('offline fixture missing')\n    def test_it(self): pass", "offline fixture missing"),
+            "xfail": ("@unittest.expectedFailure\n    def test_it(self): self.fail()", "Checks.test_it"),
+        }
+        for name, (code, clue) in tests.items():
+            with self.subTest(name=name):
+                self.out = self.root / name
+                self.suite.write_text("import unittest\nclass Checks(unittest.TestCase):\n    " + code + "\n")
+                self.check(ok=False)
+                self.assertIn(clue, (self.out / "runner.stderr").read_text())
+
+    def test_example_rejects_out_of_scope_change_despite_correct_results(self):
+        extra = self.repo / "other" / "search.py"
+        extra.parent.mkdir()
+        extra.write_text("# same basename, outside contract\n")
+        self.commit("extra file")
+        self.check(ok=False)
+        self.assertIn("actual 10;", (self.out / "runner.stdout").read_text())
+        self.assertIn("other/search.py", (self.out / "runner.stderr").read_text())
+        self.verify(ok=False)
+
+    @unittest.skipUnless(os.name == "posix", "process groups and selectable pipes")
+    def test_deadline_includes_pipes_held_after_successful_runner_exit(self):
+        self.suite.write_text(dedent("""
+            import subprocess, sys, unittest
+            class Checks(unittest.TestCase):
+                def test_child(self):
+                    subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3)"],
+                                     start_new_session=True)
+                    print("observed before timeout")
+        """))
+        self.cli("check", "--repo", self.repo, "--task", self.task, "--out", self.out, "--timeout", "1", ok=False)
+        report = json.loads((self.out / "report.json").read_bytes())
+        self.assertEqual((report["status"], report["exit_code"], report["tests_passed"]), ("failed", 124, 1))
+        self.assertIs(report["timed_out"], True)
+        self.assertIn("observed before timeout", (self.out / "runner.stdout").read_text())
+        self.verify(ok=False)

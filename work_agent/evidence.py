@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -53,7 +55,7 @@ def scrub(text):
     return pattern.sub(b"[REDACTED]", text.encode(errors="replace")).decode(errors="replace")
 
 
-def copy_log(pipe, destination, pattern, overlap):
+def copy_log(pipe, destination, pattern, overlap, deadline):
     # Retain enough of each chunk to catch a credential split across pipe reads.
     digest = hashlib.sha256()
 
@@ -64,7 +66,10 @@ def copy_log(pipe, destination, pattern, overlap):
     with pipe:
         pending = b""
         while True:
-            chunk = pipe.read(65536)
+            # A detached grandchild may keep the pipe open after the runner exits.
+            left = deadline - time.monotonic()
+            expired = os.name == "posix" and (left <= 0 or not select.select([pipe], [], [], left)[0])
+            chunk = b"" if expired else pipe.read1(65536)
             data = pending + chunk
             boundary = max(0, len(data) - overlap) if chunk else len(data)
             start = 0
@@ -77,7 +82,7 @@ def copy_log(pipe, destination, pattern, overlap):
             boundary = max(start, boundary)
             emit(data[start:boundary])
             if not chunk:
-                return digest.hexdigest()
+                return digest.hexdigest(), expired
             pending = data[boundary:]
 
 
@@ -109,7 +114,8 @@ def git(directory, *args, output=None):
 
 def checkout(source, destination, revision):
     # --no-local creates independent object files; no writable origin is retained.
-    git(destination.parent, "clone", "--quiet", "--no-local", "--no-checkout", "--", source, destination)
+    git(destination.parent, "clone", "--quiet", "--no-local", "--no-checkout", "--single-branch",
+        "--", source, destination)
     git(destination, "checkout", "--quiet", "--detach", revision)
     git(destination, "remote", "remove", "origin")
 
@@ -157,14 +163,15 @@ def digest_tree(root):
 
 def invoke(argv, cwd, env, out, timeout):
     pattern, overlap = credential_pattern()
+    deadline = time.monotonic() + timeout
     with (out / "runner.stdout").open("xb") as stdout, (out / "runner.stderr").open("xb") as stderr:
         with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, start_new_session=(os.name == "posix")) as child:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                logs = [pool.submit(copy_log, pipe, target, pattern, overlap)
+                logs = [pool.submit(copy_log, pipe, target, pattern, overlap, deadline)
                         for pipe, target in ((child.stdout, stdout), (child.stderr, stderr))]
                 try:
-                    code, timed_out = child.wait(timeout=timeout), False
+                    code, timed_out = child.wait(timeout=max(0, deadline - time.monotonic())), False
                 except subprocess.TimeoutExpired:
                     code, timed_out = 124, True
                 finally:
@@ -176,5 +183,8 @@ def invoke(argv, cwd, env, out, timeout):
                     elif child.poll() is None:
                         child.kill()
                     child.wait()
-                checksums = {name: log.result() for name, log in zip(("runner.stdout", "runner.stderr"), logs)}
-    return code, timed_out, checksums
+                checksums = {}
+                for name, log in zip(("runner.stdout", "runner.stderr"), logs):
+                    checksums[name], expired = log.result()
+                    timed_out |= expired
+    return 124 if timed_out else code, timed_out, checksums

@@ -21,10 +21,15 @@ ID 在两组之间不能重名。只有用户明确限定实现方法时才把�
 
 按[命令速查](native.md)运行。REPO 是干净的本地 Git 仓库。候选 HEAD 必须以 base 为祖先。需要保护原项目或尚未获准提交时，在外部独立副本做候选提交，核实纳入的文件。不要把提交前的改动当成已经测过。TASK、REPO、OUT 互不包含，每次测量使用新的 OUT。
 
-`check` 在提交的独立副本中运行外部测试，默认超时 300 秒，可用 `--timeout` 指定。用例的当前目录是候选根目录，`WA_BASE_SHA`、`WA_CANDIDATE_SHA` 是两处提交号，`WA_SPEC` 和 `WA_ACCEPTANCE` 指向契约与测试快照。接入其他语言时可从 unittest 调用该项目的独立检查并断言退出状态与真实输出。
+`check` 只克隆候选所在的单条分支，保留其祖先历史，不依赖其他分支。用例的当前目录是候选根目录，`WA_BASE_SHA`、`WA_CANDIDATE_SHA` 是两处提交号，`WA_SPEC` 和 `WA_ACCEPTANCE` 指向契约与测试快照。测试进程默认限时 300 秒，可通过 `--timeout` 指定。在 macOS 和 Linux 上，该预算也覆盖等待输出管道关闭的时间。准备副本和复核不计入。自行脱离进程组的任务可能继续运行，测试应负责清理。
 
-- 测试失败或执行异常，查看 OUT 中的 `report.json`、`runner.stdout`、`runner.stderr` 和可用的完成回执。保留现场，再按原因决定修复或澄清。不要用改写门槛消除失败。
-- 退出 0 且状态为 `review` 时，test 比对报告、候选 SHA、`candidate.diff`、`completion.json` 和原始输出。逐项核查反例、性能读数及代码约束。用例数不能替代覆盖判断。
+测试方法用断言表达预期，返回 `None`。异步用例用 `unittest.IsolatedAsyncioTestCase` 和 `asyncSetUp`、`asyncTearDown`。普通初始化和清理函数必须同步执行。跨语言检查可由 unittest 启动，断言退出状态和真实输出。每项测试使用稳定且可区分的 ID。
+
+执行器隔离字节码缓存。继承环境的 Python 子进程禁写缓存，快照含 `.pyc` 或外部指定了缓存路径时，另用本次测量的独立目录读取。单独使用 `-B` 仍可能读到旧缓存。子进程若使用 `-I`、`-E`、清空环境或自行生成缓存，应显式传入 `-X pycache_prefix=<本次独立目录>` 或自行核实实际执行的源码。
+
+- 先读 OUT 的 `report.json` 和 `completion.json`（若有）。非空计划的计划数、启动数、完成数、通过数必须一致，`plan_matched` 表示发现的用例 ID 及各自次数与成功记录一致。同一方法内的子测试不单独计数。
+- 用 `runner.stdout` 查测量值，`runner.stderr` 查诊断、失败和跳过原因。需要核对启动顺序或定位中断时再读 `runner.tests`，其中每行记录一次启动的用例 ID。三份记录都参与成功报告的摘要校验。保留失败现场，修复后用新目录复测。
+- 只有退出 0 且状态为 `review` 才可送审。test 比对候选 SHA、`candidate.diff` 与原始证据，逐项核查反例、性能和代码约束。门禁不能自动判断断言是否足够，或识别两个同名 ID 背后的不同业务场景。
 
 test 将结果写入 `OUT/review.json`。下例仅示意字段，须填写实际核对的 SHA、报告文件的 SHA-256 及证据。无法证明的条目写明缺口，verdict 取 `fail`。
 
@@ -34,14 +39,16 @@ test 将结果写入 `OUT/review.json`。下例仅示意字段，须填写实际
   "report_sha256": "<check 返回的报告摘要>",
   "verdict": "pass",
   "evidence": {
-    "position": "runner.stdout 记录 392 个独立期望及两组各 392 个变换检查。",
+    "position": "runner.stdout 记录 392 个独立期望、两组各 392 个变换检查和 63 个边界检查。",
     "reads": "runner.stdout 显示 10 次读取，上限为 11。",
-    "scope": "git diff --name-only 对照基线与候选，仅列出 search.py。"
+    "scope": "test_scope 核对两次提交，只改了 search.py，与 candidate.diff 一致。"
   }
 }
 ```
 
-`verify` 复核提交、原契约与用例、执行器、回执和证据摘要。全部 ID 要逐一对应。首份有效判定保存在 `decision.json`，重复执行会重新核验。缺审查或证据不符均不放行。只有退出 0 且 `status` 为 `passed` 才可交付对应提交。交付时附版本、证据目录和局限。这不授予合并或推送权限。
+`verify` 先拒绝缺失、过期或条款不全的审查，再复核提交、契约与用例、执行器、回执和证据摘要。首份有效判定保存在 `decision.json`，重复执行会重新核验。只有退出 0 且 `status` 为 `passed` 才可交付对应提交。交付时附版本、证据目录和局限。这不授予合并或推送权限。
+
+旧版证据不补写新字段。缺少 `runner.tests` 或 `plan_matched` 的历史报告请用当时的门禁和环境复核，例如 `b653b3c`。升级门禁后为当前交付重新测量、审查。
 
 续接时保留原路径和解释器，对既有 OUT 重新运行 verify，不能只看历史判定。契约确需修订时记录依据并保留原件，在新目录重测。原生会话负责独立审查者的身份与证据含义。门禁只验证结构、版本和一致性，无法抵御同权限恶意代码或伪造的全套材料。只运行可信代码，不可信任务应使用有权限隔离的执行环境。
 
